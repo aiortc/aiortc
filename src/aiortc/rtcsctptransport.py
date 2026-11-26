@@ -824,7 +824,7 @@ class RTCSctpTransport(EventEmitter):
         """
         if not self.__started:
             self.__started = True
-            self.__state = "connecting"
+            self._set_transport_state("connecting")
             self._remote_port = remotePort
             if remoteCaps is not None:
                 self._remote_max_message_size = remoteCaps.maxMessageSize
@@ -993,7 +993,7 @@ class RTCSctpTransport(EventEmitter):
 
             # Once the association is closed, the remaining chunks are discarded
             # and no SACK is sent.
-            if self.state == "closed":
+            if self._association_state == self.State.CLOSED:
                 return
 
         # send SACK if needed
@@ -1724,19 +1724,21 @@ class RTCSctpTransport(EventEmitter):
             self._association_state = state
 
         if state == self.State.ESTABLISHED:
-            self.__state = "connected"
+            self._set_transport_state("connected")
             for channel in list(self._data_channels.values()):
                 # A data channel which is already closing must not become open
                 # (W3C WebRTC section 6.2.2).
                 if channel.negotiated and channel.readyState == "connecting":
                     channel._setReadyState("open")
             asyncio.ensure_future(self._data_channel_flush())
+        elif state == self.State.SHUTDOWN_RECEIVED:
+            self._set_transport_state("closed")
         elif state == self.State.CLOSED:
             self._reconfig_timer_cancel()
             self._t1_cancel()
             self._t2_cancel()
             self._t3_cancel()
-            self.__state = "closed"
+            self._set_transport_state("closed")
             self.__transport._unregister_data_receiver(self)
 
             # Close data channels (W3C WebRTC section 6.2.5). Those which have no
@@ -1753,6 +1755,11 @@ class RTCSctpTransport(EventEmitter):
             # no more events will be emitted, so remove all event listeners
             # to facilitate garbage collection.
             self.remove_all_listeners()
+
+    def _set_transport_state(self, state: str) -> None:
+        if state != self.__state:
+            self.__state = state
+            self.emit("statechange")
 
     # timers
 
