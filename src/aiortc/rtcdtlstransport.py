@@ -40,8 +40,8 @@ V = TypeVar("V")
 
 logger = logging.getLogger(__name__)
 
-# The maximum size of a datagram carrying several DTLS records, a safe path
-# MTU which avoids IP fragmentation (RFC 8261 section 5).
+# The maximum size of a DTLS datagram, a safe path MTU which avoids IP
+# fragmentation (RFC 8261 section 5).
 DTLS_MAX_DATAGRAM_LENGTH = 1200
 
 # Mapping of supported `RTCDtlsFingerprint` algorithms to the
@@ -243,7 +243,8 @@ class RTCCertificate:
         self, srtp_profiles: list[SRTPProtectionProfile]
     ) -> SSL.Context:
         ctx = SSL.Context(SSL.DTLS_METHOD)
-        ctx.set_options(SSL.OP_NO_TICKET)
+        # A memory BIO cannot report the MTU, so keep the one we set instead.
+        ctx.set_options(SSL.OP_NO_QUERY_MTU | SSL.OP_NO_TICKET)
         ctx.set_verify(
             SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *args: True
         )
@@ -585,6 +586,8 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 srtp_profiles=self._srtp_profiles
             )
         )
+        # Size records to fit the path MTU (RFC 6347 section 4.1.1).
+        self._ssl.set_ciphertext_mtu(DTLS_MAX_DATAGRAM_LENGTH)
         if self._role == "server":
             self._ssl.set_accept_state()
         else:
