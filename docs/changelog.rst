@@ -3,6 +3,16 @@ Changelog
 
 .. currentmodule:: aiortc
 
+1.17.2
+------
+
+RTP
+...
+
+ * Limit RTP retransmissions to the number of packets sent, so that a peer can
+   no longer make :class:`RTCRtpSender` retransmit thousands of packets with a
+   single NACK.
+
 1.17.1
 ------
 

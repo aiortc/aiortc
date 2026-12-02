@@ -57,7 +57,7 @@ from .stats import (
     RTCTransportStats,
 )
 
-__version__ = "1.17.1"
+__version__ = "1.17.2"
 
 # Set default logging handler to avoid "No handler found" warnings.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
