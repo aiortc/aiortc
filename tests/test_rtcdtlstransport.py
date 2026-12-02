@@ -4,6 +4,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from aiortc.rtcdtlstransport import (
+    DTLS_MAX_DATAGRAM_LENGTH,
     SRTP_AEAD_AES_256_GCM,
     SRTP_AES128_CM_SHA1_80,
     RTCCertificate,
@@ -11,7 +12,9 @@ from aiortc.rtcdtlstransport import (
     RTCDtlsParameters,
     RTCDtlsTransport,
     RtpRouter,
+    pack_dtls_records,
 )
+from aiortc.rtcicetransport import RTCIceTransport
 from aiortc.rtcrtpparameters import (
     RTCRtpCodecParameters,
     RTCRtpDecodingParameters,
@@ -33,6 +36,9 @@ from aiortc.rtp import (
     RtpPacket,
     pack_remb_fci,
 )
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from OpenSSL import SSL
 
 from .utils import asynctest, dummy_ice_transport_pair, load, set_loss_pattern
@@ -74,6 +80,110 @@ class DummyRtpSender:
 
     async def _handle_rtcp_packet(self, packet: AnyRtcpPacket) -> None:
         pass
+
+
+def dtls_ciphertext(length: int, first_byte: int) -> bytes:
+    """
+    Build a DTLS 1.3 encrypted record whose header ends with the length.
+    """
+    sequence_number = bytes(2 if first_byte & 0x08 else 1)
+    return (
+        bytes([first_byte])
+        + sequence_number
+        + length.to_bytes(2, "big")
+        + bytes(length)
+    )
+
+
+def dtls_plaintext(length: int) -> bytes:
+    """
+    Build a DTLS 1.2 handshake record.
+    """
+    return bytes([22, 254, 253]) + bytes(8) + length.to_bytes(2, "big") + bytes(length)
+
+
+def generate_large_certificate() -> RTCCertificate:
+    """
+    Generate a certificate which does not fit in a single datagram.
+    """
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "aiortc")])
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(
+            x509.UnrecognizedExtension(x509.ObjectIdentifier("2.999.1"), bytes(2000)),
+            critical=False,
+        )
+    )
+    return RTCCertificate(key=key, cert=builder.sign(key, hashes.SHA256()))
+
+
+def record_datagrams(transport: RTCIceTransport) -> list[bytes]:
+    """
+    Keep a copy of the datagrams sent over the transport.
+    """
+    datagrams: list[bytes] = []
+    send = transport._send
+
+    async def record(data: bytes) -> None:
+        datagrams.append(data)
+        await send(data)
+
+    transport._send = record
+    return datagrams
+
+
+class PackDtlsRecordsTest(TestCase):
+    def test_ciphertext(self) -> None:
+        # 16 bit and 8 bit sequence numbers.
+        record1 = dtls_ciphertext(700, first_byte=0x2E)
+        record2 = dtls_ciphertext(700, first_byte=0x26)
+        record3 = dtls_ciphertext(100, first_byte=0x2F)
+        self.assertEqual(len(record1), 705)
+        self.assertEqual(len(record2), 704)
+        self.assertEqual(
+            pack_dtls_records(record1 + record2 + record3),
+            [record1, record2 + record3],
+        )
+
+    def test_ciphertext_without_length(self) -> None:
+        record1 = dtls_plaintext(100)
+        # Neither a length, nor a length we can find after a connection ID.
+        for first_byte in [0x2A, 0x3E]:
+            record2 = bytes([first_byte]) + bytes(200)
+            self.assertEqual(pack_dtls_records(record1 + record2), [record1 + record2])
+
+        record1 = dtls_plaintext(1100)
+        record2 = bytes([0x2A]) + bytes(200)
+        self.assertEqual(pack_dtls_records(record1 + record2), [record1, record2])
+
+    def test_empty(self) -> None:
+        self.assertEqual(pack_dtls_records(b""), [])
+
+    def test_large_record(self) -> None:
+        small = dtls_plaintext(100)
+        large = dtls_plaintext(DTLS_MAX_DATAGRAM_LENGTH)
+        self.assertEqual(pack_dtls_records(large), [large])
+        self.assertEqual(
+            pack_dtls_records(small + large + small), [small, large, small]
+        )
+
+    def test_plaintext(self) -> None:
+        record = dtls_plaintext(500)
+        self.assertEqual(len(record), 513)
+        self.assertEqual(pack_dtls_records(record), [record])
+        self.assertEqual(pack_dtls_records(2 * record), [2 * record])
+        self.assertEqual(pack_dtls_records(3 * record), [2 * record, record])
+        self.assertEqual(
+            pack_dtls_records(5 * record), [2 * record, 2 * record, record]
+        )
 
 
 class RTCCertificateTest(TestCase):
@@ -225,26 +335,31 @@ class RTCDtlsTransportTest(TestCase):
             session1.start(session2.getLocalParameters()),
             session2.start(session1.getLocalParameters()),
         )
-        self.assertCounters(session1, session2, 2, 2)
+        await asyncio.sleep(0.1)
 
-        # send RTP
+        # The number of handshake packets depends on the DTLS version.
+        sent1 = session1._get_stats()[session1._stats_id].packetsSent
+        sent2 = session2._get_stats()[session2._stats_id].packetsSent
+        self.assertCounters(session1, session2, sent1, sent2)
+
+        # Send RTP.
         await session1._send_rtp(RTP)
         await asyncio.sleep(0.1)
-        self.assertCounters(session1, session2, 3, 2)
+        self.assertCounters(session1, session2, sent1 + 1, sent2)
         self.assertEqual(len(receiver2.rtcp_packets), 0)
         self.assertEqual(len(receiver2.rtp_packets), 1)
 
-        # send RTCP
+        # Send RTCP.
         await session2._send_rtp(RTCP)
         await asyncio.sleep(0.1)
-        self.assertCounters(session1, session2, 3, 3)
+        self.assertCounters(session1, session2, sent1 + 1, sent2 + 1)
         self.assertEqual(len(receiver1.rtcp_packets), 1)
         self.assertEqual(len(receiver1.rtp_packets), 0)
 
-        # shutdown
+        # Shut down.
         await session1.stop()
         await asyncio.sleep(0.1)
-        self.assertCounters(session1, session2, 4, 3)
+        self.assertCounters(session1, session2, sent1 + 2, sent2 + 1)
         self.assertEqual(session1.state, "closed")
         self.assertEqual(session2.state, "closed")
 
@@ -510,6 +625,36 @@ class RTCDtlsTransportTest(TestCase):
         )
         self.assertEqual(session1.state, "connected")
         self.assertIsNone(session1._ssl.DTLSv1_get_timeout())
+
+        await session1.stop()
+        await session2.stop()
+
+    @asynctest
+    async def test_large_flight(self) -> None:
+        """
+        Flights which do not fit in a datagram are sent as whole records.
+        """
+        transport1, transport2 = dummy_ice_transport_pair()
+        datagrams1 = record_datagrams(transport1)
+        datagrams2 = record_datagrams(transport2)
+
+        certificate1 = generate_large_certificate()
+        session1 = RTCDtlsTransport(transport1, [certificate1])
+
+        certificate2 = generate_large_certificate()
+        session2 = RTCDtlsTransport(transport2, [certificate2])
+
+        await asyncio.gather(
+            session1.start(session2.getLocalParameters()),
+            session2.start(session1.getLocalParameters()),
+        )
+        self.assertEqual(session1.state, "connected")
+        self.assertEqual(session2.state, "connected")
+
+        for datagrams in [datagrams1, datagrams2]:
+            self.assertGreater(sum(len(datagram) for datagram in datagrams), 2000)
+            for datagram in datagrams:
+                self.assertLessEqual(len(datagram), DTLS_MAX_DATAGRAM_LENGTH)
 
         await session1.stop()
         await session2.stop()
