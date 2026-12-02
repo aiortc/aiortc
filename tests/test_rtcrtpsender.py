@@ -22,6 +22,7 @@ from aiortc.rtp import (
     RTCP_PSFB_FIR,
     RTCP_PSFB_PLI,
     RTCP_RTPFB_NACK,
+    RTP_HISTORY_SIZE,
     AnyRtcpPacket,
     RtcpByePacket,
     RtcpPsfbPacket,
@@ -40,7 +41,7 @@ from aiortc.stats import (
     RTCRemoteInboundRtpStreamStats,
     RTCStatsReport,
 )
-from aiortc.utils import uint32_add
+from aiortc.utils import uint16_add, uint32_add
 from av import AudioFrame
 
 from tests.test_mediastreams import VideoPacketStreamTrack
@@ -231,6 +232,70 @@ class RTCRtpSenderTest(TestCase):
             self.assertEqual(outbound_rtp.nackCount, 1)
 
             # clean shutdown
+            await sender.stop()
+
+    @asynctest
+    async def test_handle_rtcp_nack_budget(self) -> None:
+        """
+        Retransmissions requested by NACKs do not outnumber the packets sent.
+        """
+        frames: asyncio.Queue[int] = asyncio.Queue()
+        rtp: list[RtpPacket] = []
+
+        async def mock_next_encoded_frame(
+            codec: RTCRtpCodecParameters, track: MediaStreamTrack
+        ) -> RTCEncodedFrame:
+            # Send a frame of the given number of packets, once the test asks.
+            count = await frames.get()
+            return RTCEncodedFrame([b"a"] * count, 3000, None)
+
+        async def mock_send_rtp(data: bytes) -> None:
+            if not is_rtcp(data):
+                rtp.append(RtpPacket.parse(data))
+
+        async def send_frame(count: int) -> list[int]:
+            total = len(rtp) + count
+            await frames.put(count)
+            while len(rtp) < total:
+                await asyncio.sleep(0.01)
+            return [packet.sequence_number for packet in rtp[-count:]]
+
+        async def nack(lost: list[int]) -> int:
+            count = len(rtp)
+            await sender._handle_rtcp_packet(
+                RtcpRtpfbPacket(
+                    fmt=RTCP_RTPFB_NACK,
+                    ssrc=1234,
+                    media_ssrc=sender._ssrc,
+                    lost=lost,
+                )
+            )
+            return len(rtp) - count
+
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            local_transport._send_rtp = mock_send_rtp  # type: ignore
+
+            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+            sender._next_encoded_frame = mock_next_encoded_frame  # type: ignore
+            await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC]))
+
+            # Send 3 packets, then check a NACK naming them over and over only
+            # gets 3 retransmissions, and the next NACK gets none.
+            sent = await send_frame(3)
+            self.assertEqual(await nack(sent * 100), 3)
+            self.assertEqual(await nack(sent), 0)
+
+            # Send 200 packets, then check the budget is capped to the history.
+            sent = await send_frame(200)
+            self.assertEqual(await nack(sent * 2), RTP_HISTORY_SIZE)
+            self.assertEqual(await nack(sent), 0)
+
+            # Send 1 packet, then check a NACK for packets which are no longer
+            # in the history does not use up the budget.
+            sent = await send_frame(1)
+            self.assertEqual(await nack([uint16_add(sent[0], -RTP_HISTORY_SIZE)]), 0)
+            self.assertEqual(await nack(sent), 1)
+
             await sender.stop()
 
     @asynctest

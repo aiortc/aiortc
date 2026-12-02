@@ -154,6 +154,7 @@ class RTCRtpSender:
         self.__rtp_started = asyncio.Event()
         self.__rtp_task: Optional[asyncio.Future[None]] = None
         self.__rtp_history: dict[int, RtpPacket] = {}
+        self.__rtx_budget = 0
         self.__rtcp_exited = asyncio.Event()
         self.__rtcp_started = asyncio.Event()
         self.__rtcp_task: Optional[asyncio.Future[None]] = None
@@ -379,6 +380,11 @@ class RTCRtpSender:
         elif isinstance(packet, RtcpRtpfbPacket) and packet.fmt == RTCP_RTPFB_NACK:
             self.__nack_count += 1
             for seq in packet.lost:
+                # Retransmissions are limited to one per packet sent, and NACKs
+                # beyond that are ignored to limit the bitrate (RFC 4588 section 7).
+                if not self.__rtx_budget:
+                    self.__log_debug("x Retransmission budget exhausted")
+                    break
                 await self._retransmit(seq)
         elif isinstance(packet, RtcpPsfbPacket) and packet.fmt in (
             RTCP_PSFB_FIR,  # Full Instantaneous Resolution
@@ -455,6 +461,7 @@ class RTCRtpSender:
             self.__log_debug("> %s", packet)
             packet_bytes = packet.serialize(self.__rtp_header_extensions_map)
             await self.transport._send_rtp(packet_bytes)
+            self.__rtx_budget -= 1
 
             # Retransmissions count towards the stream's stats (webrtc-stats,
             # "outbound-rtp"), and RTX ones are not part of its RTCP sender reports.
@@ -571,6 +578,9 @@ class RTCRtpSender:
                     )
                     packet_bytes = packet.serialize(self.__rtp_header_extensions_map)
                     await self.transport._send_rtp(packet_bytes)
+
+                    # Each packet sent allows one retransmission, up to the history.
+                    self.__rtx_budget = min(self.__rtx_budget + 1, RTP_HISTORY_SIZE)
 
                     self.__octet_count += len(payload)
                     self.__packet_count += 1
