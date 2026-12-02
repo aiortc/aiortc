@@ -3,6 +3,17 @@ Changelog
 
 .. currentmodule:: aiortc
 
+1.17.1
+------
+
+DTLS
+....
+
+ * Fix DTLS handshakes with `cryptography` 51, whose OpenSSL 4.1 negotiates
+   DTLS 1.3 with a post-quantum key exchange.
+ * Send DTLS handshake messages as whole records, in datagrams of at most 1200
+   bytes, which also fixes handshakes with large certificates.
+
 1.17.0
 ------
 
