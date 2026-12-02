@@ -12,6 +12,7 @@ from aiortc.rtcdtlstransport import (
     RTCDtlsParameters,
     RTCDtlsTransport,
     RtpRouter,
+    dtls_record_length,
     pack_dtls_records,
 )
 from aiortc.rtcicetransport import RTCIceTransport
@@ -655,6 +656,12 @@ class RTCDtlsTransportTest(TestCase):
             self.assertGreater(sum(len(datagram) for datagram in datagrams), 2000)
             for datagram in datagrams:
                 self.assertLessEqual(len(datagram), DTLS_MAX_DATAGRAM_LENGTH)
+
+            # The certificate is split into records which fill the MTU.
+            self.assertIn(
+                DTLS_MAX_DATAGRAM_LENGTH,
+                [dtls_record_length(datagram, 0) for datagram in datagrams],
+            )
 
         await session1.stop()
         await session2.stop()
