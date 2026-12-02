@@ -5,6 +5,8 @@ from av.packet import Packet
 
 from ..jitterbuffer import JitterFrame
 
+PACKET_MAX = 1200 - 12 - 12 - 2
+
 
 class Decoder(metaclass=ABCMeta):
     @abstractmethod
