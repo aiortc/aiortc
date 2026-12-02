@@ -40,6 +40,10 @@ V = TypeVar("V")
 
 logger = logging.getLogger(__name__)
 
+# The maximum size of a datagram carrying several DTLS records, a safe path
+# MTU which avoids IP fragmentation (RFC 8261 section 5).
+DTLS_MAX_DATAGRAM_LENGTH = 1200
+
 # Mapping of supported `RTCDtlsFingerprint` algorithms to the
 # corresponding argument for `x509.Certificate.fingerprint`.
 X509_DIGEST_ALGORITHMS = {
@@ -104,6 +108,28 @@ def certificate_digest(certificate: x509.Certificate, algorithm: str) -> str:
     return ":".join(hexstring[x : x + 2] for x in range(0, len(hexstring), 2))
 
 
+def dtls_record_length(data: bytes, pos: int) -> int:
+    """
+    Return the length of the DTLS record which starts at `pos`, including
+    its header.
+    """
+    first_byte = data[pos]
+    if first_byte & 0xE0 != 0x20:
+        # DTLSPlaintext and DTLS 1.2 records have a 13 byte header which
+        # ends with the length (RFC 9147 section 4).
+        header_length = 13
+    elif first_byte & 0x14 == 0x04:
+        # DTLSCiphertext has an 8 or 16 bit sequence number, here followed
+        # by the length (RFC 9147 section 4).
+        header_length = 5 if first_byte & 0x08 else 4
+    else:
+        # A record without a length runs to the end of the datagram
+        # (RFC 9147 section 4.3).
+        return len(data) - pos
+    length = int.from_bytes(data[pos + header_length - 2 : pos + header_length], "big")
+    return header_length + length
+
+
 def generate_certificate(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
     name = x509.Name(
         [
@@ -124,6 +150,27 @@ def generate_certificate(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
         .not_valid_after(now + datetime.timedelta(days=30))
     )
     return builder.sign(key, hashes.SHA256(), default_backend())
+
+
+def pack_dtls_records(data: bytes) -> list[bytes]:
+    """
+    Pack consecutive DTLS records into datagrams.
+
+    Records are never split, and a datagram only exceeds
+    `DTLS_MAX_DATAGRAM_LENGTH` if a single record does.
+    """
+    datagrams: list[bytes] = []
+    start = 0
+    pos = 0
+    while pos < len(data):
+        end = pos + dtls_record_length(data, pos)
+        if end - start > DTLS_MAX_DATAGRAM_LENGTH and pos > start:
+            datagrams.append(data[start:pos])
+            start = pos
+        pos = end
+    if start < len(data):
+        datagrams.append(data[start:])
+    return datagrams
 
 
 class State(enum.Enum):
@@ -763,13 +810,17 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         """
         Flush outgoing data which OpenSSL put in our BIO to the transport.
         """
+        data = b""
         try:
-            data = self._ssl.bio_read(1500)
+            while True:
+                data += self._ssl.bio_read(1500)
         except SSL.Error:
-            data = b""
-        if data:
-            await self.transport._send(data)
-            self.__tx_bytes += len(data)
+            pass
+
+        # Records MUST NOT span datagrams (RFC 9147 section 4.3).
+        for datagram in pack_dtls_records(data):
+            await self.transport._send(datagram)
+            self.__tx_bytes += len(datagram)
             self.__tx_packets += 1
 
     def __log_debug(self, msg: str, *args: object) -> None:
