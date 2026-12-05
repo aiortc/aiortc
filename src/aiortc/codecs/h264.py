@@ -22,6 +22,7 @@ MAX_FRAME_RATE = 30
 PACKET_MAX = 1300
 
 NAL_TYPE_FU_A = 28
+NAL_TYPE_IDR = 5
 NAL_TYPE_STAP_A = 24
 
 NAL_HEADER_SIZE = 1
@@ -311,3 +312,10 @@ class H264Encoder(Encoder):
 def h264_depayload(payload: bytes) -> bytes:
     descriptor, data = H264PayloadDescriptor.parse(payload)
     return data
+
+
+def h264_is_keyframe(data: bytes) -> bool:
+    return any(
+        nalu and nalu[0] & 0x1F == NAL_TYPE_IDR
+        for nalu in data.split(bytes([0, 0, 0, 1]))
+    )
