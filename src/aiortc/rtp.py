@@ -10,8 +10,8 @@ from av import AudioFrame
 from .rtcrtpparameters import RTCRtpParameters
 from .utils import uint16_add
 
-# used for NACK and retransmission
-RTP_HISTORY_SIZE = 128
+# Used for NACK and retransmission, as many packets as the video jitter buffer holds.
+RTP_HISTORY_SIZE = 512
 
 # reserved to avoid confusion with RTCP
 FORBIDDEN_PAYLOAD_TYPES = range(72, 77)
