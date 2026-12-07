@@ -18,5 +18,5 @@ class CodecsTest(TestCase):
             get_encoder(BOGUS_CODEC)
 
     def test_is_keyframe(self) -> None:
-        # Frames of codecs without references are never held back.
-        self.assertTrue(is_keyframe(BOGUS_CODEC, b""))
+        with self.assertRaises(ValueError):
+            is_keyframe(BOGUS_CODEC, b"")

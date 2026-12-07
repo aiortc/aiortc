@@ -51,7 +51,11 @@ from .utils import uint16_add, uint16_gt
 
 logger = logging.getLogger(__name__)
 
-# Minimum interval between PLIs, as libwebrtc's kMaxWaitForKeyFrame.
+# Minimum interval between PLIs. Sending one for every undecodable frame leads to
+# many keyframes, which are large (RFC 4585 section 6.3.1), and hence low quality.
+# Ideally this would be based on the RTT and frame rate, but a receiver does not
+# know the RTT without RRTR (RFC 3611 section 4.4). 200 ms is a good practical
+# value, also used by libwebrtc.
 PLI_INTERVAL = 0.2
 
 
@@ -406,7 +410,9 @@ class RTCRtpReceiver:
                     bytesReceived=stream.bytes_received
                     + stream.retransmitted_bytes_received,
                     nackCount=stream.nack_count,
-                    framesDropped=stream.frames_dropped,
+                    framesDropped=stream.frames_dropped
+                    if self.__kind == "video"
+                    else None,
                     trackIdentifier=self.track.id,
                     remoteId=remote.id if remote is not None else None,
                 )

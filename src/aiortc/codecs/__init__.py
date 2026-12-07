@@ -113,15 +113,6 @@ def depayload(codec: RTCRtpCodecParameters, payload: bytes) -> bytes:
         return payload
 
 
-def is_keyframe(codec: RTCRtpCodecParameters, data: bytes) -> bool:
-    if codec.name == "VP8":
-        return vp8_is_keyframe(data)
-    elif codec.name == "H264":
-        return h264_is_keyframe(data)
-    else:
-        return True
-
-
 def get_capabilities(kind: str) -> RTCRtpCapabilities:
     if kind not in CODECS:
         raise ValueError(f"cannot get capabilities for unknown media {kind}")
@@ -190,6 +181,19 @@ def get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
         return Vp8Encoder()
     else:
         raise ValueError(f"No encoder found for MIME type `{mimeType}`")
+
+
+def is_keyframe(codec: RTCRtpCodecParameters, data: bytes) -> bool:
+    """
+    Check whether an encoded video frame is a keyframe, i.e. can be decoded
+    without references to previous frames.
+    """
+    if codec.name == "H264":
+        return h264_is_keyframe(data)
+    elif codec.name == "VP8":
+        return vp8_is_keyframe(data)
+    else:
+        raise ValueError(f"No keyframe detection for codec `{codec.name}`")
 
 
 def is_rtx(codec: Union[RTCRtpCodecCapability, RTCRtpCodecParameters]) -> bool:

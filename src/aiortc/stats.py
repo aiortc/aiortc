@@ -60,8 +60,8 @@ class RTCInboundRtpStreamStats(RTCReceivedRtpStreamStats):
     "Total number of payload bytes received for this SSRC, including retransmissions."
     nackCount: int
     "Total number of NACK packets sent for this SSRC."
-    framesDropped: int = 0
-    "Total number of complete frames dropped because a frame they reference is missing."
+    framesDropped: Optional[int] = None
+    "Total number of frames dropped prior to decode for this SSRC, for video only."
 
 
 @dataclass(kw_only=True)

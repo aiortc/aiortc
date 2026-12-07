@@ -460,6 +460,7 @@ class RTCRtpReceiverTest(CodecTestCase):
             [inbound_rtp] = stats_of_type(report, RTCInboundRtpStreamStats)
             self.assertEqual(inbound_rtp.packetsReceived, 10)
             self.assertEqual(inbound_rtp.bytesReceived, 1600)
+            self.assertIsNone(inbound_rtp.framesDropped)
 
             # check sources
             sources = receiver.getSynchronizationSources()
