@@ -13,7 +13,7 @@ import av
 from av.frame import Frame
 
 from . import clock
-from .codecs import depayload, get_capabilities, get_decoder, is_rtx
+from .codecs import depayload, get_capabilities, get_decoder, is_keyframe, is_rtx
 from .exceptions import InvalidStateError
 from .jitterbuffer import JitterBuffer
 from .mediastreams import MediaStreamError, MediaStreamTrack
@@ -50,6 +50,13 @@ from .stats import (
 from .utils import uint16_add, uint16_gt
 
 logger = logging.getLogger(__name__)
+
+# Minimum interval between PLIs. Sending one for every undecodable frame leads to
+# many keyframes, which are large (RFC 4585 section 6.3.1), and hence low quality.
+# Ideally this would be based on the RTT and frame rate, but a receiver does not
+# know the RTT without RRTR (RFC 3611 section 4.4). 200 ms is a good practical
+# value, also used by libwebrtc.
+PLI_INTERVAL = 0.2
 
 
 def decoder_worker(
@@ -149,6 +156,7 @@ class StreamStatistics:
         self.heard_since_report = False
 
         # Retransmissions and NACKs are counted for stats, not RTCP reports.
+        self.frames_dropped = 0
         self.nack_count = 0
         self.retransmitted_bytes_received = 0
         self.retransmitted_packets_received = 0
@@ -300,7 +308,9 @@ class RTCRtpReceiver:
         self.__decoder_error = threading.Event()
         self.__decoder_queue: queue.Queue = queue.Queue()
         self.__decoder_thread: Optional[threading.Thread] = None
+        self.__keyframe_required = kind == "video"
         self.__kind = kind
+        self.__last_pli: Optional[float] = None
         if kind == "audio":
             self.__jitter_buffer = JitterBuffer(capacity=16, prefetch=4)
             self.__nack_generator = None
@@ -400,6 +410,9 @@ class RTCRtpReceiver:
                     bytesReceived=stream.bytes_received
                     + stream.retransmitted_bytes_received,
                     nackCount=stream.nack_count,
+                    framesDropped=stream.frames_dropped
+                    if self.__kind == "video"
+                    else None,
                     trackIdentifier=self.track.id,
                     remoteId=remote.id if remote is not None else None,
                 )
@@ -608,7 +621,28 @@ class RTCRtpReceiver:
                 # Report the lost picture data to the sender (RFC 4585 section 6.3.1.1).
                 pli_flag = True
         if pli_flag:
-            await self._send_rtcp_pli(packet.ssrc)
+            self.__keyframe_required = True
+
+        # Until a keyframe arrives, frames reference pictures the decoder lacks.
+        if self.__keyframe_required:
+            dropped = 0
+            for encoded_frame in encoded_frames:
+                if is_keyframe(codec, encoded_frame.data):
+                    self.__keyframe_required = False
+                    break
+                dropped += 1
+            if dropped:
+                encoded_frames = encoded_frames[dropped:]
+                pli_flag = True
+                stream = self.__remote_streams.get(packet.ssrc)
+                if stream is not None:
+                    stream.frames_dropped += dropped
+
+        if pli_flag and self.__keyframe_required:
+            now = time.monotonic()
+            if self.__last_pli is None or now - self.__last_pli >= PLI_INTERVAL:
+                self.__last_pli = now
+                await self._send_rtcp_pli(packet.ssrc)
 
         # Decode the complete encoded frames.
         if self.__decoder_thread:

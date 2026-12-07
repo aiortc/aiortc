@@ -5,7 +5,13 @@ from unittest import TestCase
 
 import av
 from aiortc.codecs import get_decoder, get_encoder
-from aiortc.codecs.h264 import H264Decoder, H264Encoder, H264PayloadDescriptor
+from aiortc.codecs.h264 import (
+    H264Decoder,
+    H264Encoder,
+    H264PayloadDescriptor,
+    h264_depayload,
+    h264_is_keyframe,
+)
 from aiortc.jitterbuffer import JitterFrame
 from aiortc.rtcrtpparameters import RTCRtpCodecParameters
 
@@ -250,6 +256,14 @@ class H264Test(CodecTestCase):
         self.assertEqual(len(packetize_packages), 2)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
         self.assertEqual(packetize_packages[1], packages[-1])
+
+    def test_is_keyframe(self) -> None:
+        encoder = get_encoder(H264_CODEC)
+        for pts, keyframe in [(0, True), (3000, False)]:
+            frame = self.create_video_frame(width=640, height=480, pts=pts)
+            payloads, timestamp = encoder.encode(frame)
+            data = b"".join(h264_depayload(p) for p in payloads)
+            self.assertEqual(h264_is_keyframe(data), keyframe)
 
     def test_frame_encoder(self) -> None:
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)

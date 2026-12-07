@@ -1,6 +1,6 @@
 from unittest import TestCase
 
-from aiortc.codecs import get_decoder, get_encoder
+from aiortc.codecs import get_decoder, get_encoder, is_keyframe
 from aiortc.rtcrtpparameters import RTCRtpCodecParameters
 
 BOGUS_CODEC = RTCRtpCodecParameters(
@@ -16,3 +16,7 @@ class CodecsTest(TestCase):
     def test_get_encoder(self) -> None:
         with self.assertRaises(ValueError):
             get_encoder(BOGUS_CODEC)
+
+    def test_is_keyframe(self) -> None:
+        with self.assertRaises(ValueError):
+            is_keyframe(BOGUS_CODEC, b"")

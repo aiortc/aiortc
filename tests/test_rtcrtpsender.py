@@ -285,8 +285,8 @@ class RTCRtpSenderTest(TestCase):
             self.assertEqual(await nack(sent * 100), 3)
             self.assertEqual(await nack(sent), 0)
 
-            # Send 200 packets, then check the budget is capped to the history.
-            sent = await send_frame(200)
+            # Send 600 packets, then check the budget is capped to the history.
+            sent = await send_frame(600)
             self.assertEqual(await nack(sent * 2), RTP_HISTORY_SIZE)
             self.assertEqual(await nack(sent), 0)
 

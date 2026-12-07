@@ -279,3 +279,8 @@ class Vp8Encoder(Encoder):
 def vp8_depayload(payload: bytes) -> bytes:
     descriptor, data = VpxPayloadDescriptor.parse(payload)
     return data
+
+
+def vp8_is_keyframe(data: bytes) -> bool:
+    # Inverted key frame flag and start code (RFC 6386 sections 9.1 and 19.1).
+    return len(data) >= 6 and not data[0] & 1 and data[3:6] == b"\x9d\x01\x2a"
