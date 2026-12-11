@@ -1776,6 +1776,32 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(server._association_state, RTCSctpTransport.State.CLOSED)
 
     @asynctest
+    async def test_closed_not_restarted(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client.transport._register_data_receiver(client)
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            echo = CookieEchoChunk()
+            echo.body = dict(client._build_init_ack(1).params)[SCTP_STATE_COOKIE]
+
+            # A COOKIE ECHO bundled after an ABORT is discarded.
+            header = pack("!HHL", 5000, 5000, client._local_verification_tag)
+            data = bytes(AbortChunk()) + bytes(echo)
+            checksum = crc32c(header + b"\x00\x00\x00\x00" + data)
+            await client._handle_data(header + pack("<L", checksum) + data)
+            self.assertEqual(client._association_state, RTCSctpTransport.State.CLOSED)
+            self.assertEqual(sent, [])
+
+            # Later packets are no longer delivered.
+            self.assertIsNone(client.transport._data_receiver)
+
+    @asynctest
     async def test_get_timestamp(self) -> None:
         async with client_standalone() as client:
             # The timestamp reaches the peer, so it cannot be the monotonic clock.

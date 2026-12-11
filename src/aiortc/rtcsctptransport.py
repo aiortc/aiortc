@@ -989,6 +989,9 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         # handle chunks
         for chunk in chunks:
+            # Chunks bundled after an ABORT are discarded.
+            if self.state == "closed":
+                return
             await self._receive_chunk(chunk)
 
         # send SACK if needed
@@ -1703,6 +1706,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._t2_cancel()
             self._t3_cancel()
             self.__state = "closed"
+            self.__transport._unregister_data_receiver(self)
 
             # close data channels
             for stream_id in list(self._data_channels.keys()):
