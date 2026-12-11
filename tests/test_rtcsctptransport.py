@@ -2519,6 +2519,30 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(channel.readyState, "closing")
 
     @asynctest
+    async def test_receive_reconfig_reset_partial_message(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            advertised_rwnd = client._advertised_rwnd
+
+            # The first fragment of a message is held for reassembly.
+            chunk = DataChunk(flags=SCTP_DATA_FIRST_FRAG)
+            chunk.stream_id = 1
+            chunk.tsn = 1
+            chunk.user_data = b"foo"
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd - 3)
+
+            # The reset discards the fragment and releases the receive window.
+            request = StreamResetOutgoingParam(
+                request_sequence=1, response_sequence=0, last_tsn=1, streams=[1]
+            )
+            await client._receive_reconfig_param(request)
+            self.assertEqual(client._inbound_streams, {})
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd)
+
+    @asynctest
     async def test_receive_reconfig_reset_performed(self) -> None:
         sent: list[Chunk] = []
 

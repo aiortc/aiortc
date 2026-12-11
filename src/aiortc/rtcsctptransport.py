@@ -1550,7 +1550,11 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
             # mark closed inbound streams
             for stream_id in request.streams:
-                self._inbound_streams.pop(stream_id, None)
+                inbound_stream = self._inbound_streams.pop(stream_id, None)
+                if inbound_stream is not None:
+                    self._advertised_rwnd += sum(
+                        len(chunk.user_data) for chunk in inbound_stream.reassembly
+                    )
 
                 # close data channel
                 channel = self._data_channels.get(stream_id)
