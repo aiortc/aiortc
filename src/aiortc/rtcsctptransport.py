@@ -1100,7 +1100,13 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         elif isinstance(chunk, AbortChunk):
             self.__log_debug("x Association was aborted by remote party")
             self._set_state(self.State.CLOSED)
-        elif isinstance(chunk, ShutdownChunk):
+        elif isinstance(chunk, ShutdownChunk) and self._association_state in (
+            self.State.ESTABLISHED,
+            self.State.SHUTDOWN_PENDING,
+            self.State.SHUTDOWN_RECEIVED,
+            self.State.SHUTDOWN_SENT,
+            self.State.SHUTDOWN_ACK_SENT,
+        ):
             self._t2_cancel()
             self._set_state(self.State.SHUTDOWN_RECEIVED)
             shutdown_ack = ShutdownAckChunk()
@@ -1243,6 +1249,10 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._set_state(self.State.CLOSED)
             self.__log_debug("x Could not establish association")
             return
+        else:
+            self.__log_debug(
+                "x %s discarded in state %s", chunk, self._association_state
+            )
 
     async def _receive_data_chunk(self, chunk: DataChunk) -> None:
         """

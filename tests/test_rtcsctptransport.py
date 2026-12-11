@@ -3007,6 +3007,28 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._association_state, RTCSctpTransport.State.CLOSED)
 
     @asynctest
+    async def test_receive_shutdown_before_established(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        for state in [
+            RTCSctpTransport.State.COOKIE_WAIT,
+            RTCSctpTransport.State.COOKIE_ECHOED,
+        ]:
+            with self.subTest(state=state):
+                sent.clear()
+                async with client_standalone() as client:
+                    client._send_chunk = capture_send_chunk  # type: ignore
+                    client._set_state(state)
+
+                    # The SHUTDOWN is discarded.
+                    await client._receive_chunk(ShutdownChunk())
+                    self.assertEqual(client._association_state, state)
+                    self.assertEqual(sent, [])
+
+    @asynctest
     async def test_mark_received(self) -> None:
         async with client_standalone() as client:
             client._last_received_tsn = 0
