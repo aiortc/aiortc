@@ -1198,7 +1198,15 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._t1_cancel()
             cookie_ack = CookieAckChunk()
             await self._send_chunk(cookie_ack)
-            self._set_state(self.State.ESTABLISHED)
+
+            # A duplicate COOKIE ECHO does not take a shutting down association
+            # back to ESTABLISHED (RFC 9260 section 5.2.4).
+            if self._association_state in (
+                self.State.CLOSED,
+                self.State.COOKIE_WAIT,
+                self.State.COOKIE_ECHOED,
+            ):
+                self._set_state(self.State.ESTABLISHED)
 
         elif (
             isinstance(chunk, InitAckChunk)
