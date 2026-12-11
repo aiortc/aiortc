@@ -2242,6 +2242,24 @@ class RTCSctpTransportTest(TestCase):
             client._sack_needed = False
 
     @asynctest
+    async def test_receive_forward_tsn_too_far(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+
+            # A TSN beyond the Gap Ack Block offsets is discarded.
+            chunk = ForwardTsnChunk()
+            chunk.cumulative_tsn = 0x10000
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 0)
+
+            # The last one which fits is accepted.
+            chunk.cumulative_tsn = 0xFFFF
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 0xFFFF)
+
+    @asynctest
     async def test_receive_forward_tsn_message_in_progress(self) -> None:
         received = []
 

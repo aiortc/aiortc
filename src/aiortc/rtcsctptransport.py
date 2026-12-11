@@ -1303,6 +1303,16 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         if uint32_gte(self._last_received_tsn, chunk.cumulative_tsn):
             return
 
+        # Like DATA, a TSN beyond the 16-bit Gap Ack Block offsets is not accepted
+        # (RFC 9260 section 6.2).
+        if uint32_gt(
+            chunk.cumulative_tsn, (self._last_received_tsn + 0xFFFF) % SCTP_TSN_MODULO
+        ):
+            self.__log_debug(
+                "x FORWARD TSN chunk TSN %d is too far ahead", chunk.cumulative_tsn
+            )
+            return
+
         def is_obsolete(x: int) -> bool:
             return uint32_gt(x, self._last_received_tsn)
 
