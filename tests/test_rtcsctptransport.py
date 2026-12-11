@@ -2979,6 +2979,26 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._flight_size, USERDATA_MAX_LENGTH)
 
     @asynctest
+    async def test_receive_sack_half_range(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+
+            # A TSN 2^31 after the last one sent was not sent either.
+            sack = SackChunk()
+            sack.cumulative_tsn = 2**31
+            await client._receive_chunk(sack)
+            self.assertIsInstance(sent[-1], AbortChunk)
+            self.assertEqual(client._association_state, RTCSctpTransport.State.CLOSED)
+
+    @asynctest
     async def test_receive_sack_invalid_gap(self) -> None:
         async with client_standalone() as client:
             client._advanced_peer_ack_tsn = 0

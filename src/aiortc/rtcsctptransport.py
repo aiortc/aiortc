@@ -1362,7 +1362,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         highest_acked_tsn = (
             chunk.cumulative_tsn + max((end for _, end in chunk.gaps), default=0)
         ) % SCTP_TSN_MODULO
-        if uint32_gt(highest_acked_tsn, highest_sent_tsn):
+        # TSNs 2^31 apart compare neither way (RFC 1982 section 3.2).
+        if not uint32_gte(highest_sent_tsn, highest_acked_tsn):
             self.__log_debug("x SACK chunk acknowledges TSN %d", highest_acked_tsn)
             await self._abort()
             self._set_state(self.State.CLOSED)
