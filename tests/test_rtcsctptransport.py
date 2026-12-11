@@ -20,6 +20,7 @@ from aiortc.rtcsctptransport import (
     SCTP_DATA_UNORDERED,
     SCTP_MAX_PACKET_LENGTH,
     SCTP_PRSCTP_SUPPORTED,
+    SCTP_STATE_COOKIE,
     SCTP_STR_RESET_OUT_REQUEST,
     SCTP_STR_RESET_RESPONSE,
     USERDATA_MAX_LENGTH,
@@ -28,6 +29,7 @@ from aiortc.rtcsctptransport import (
     WEBRTC_STRING,
     AbortChunk,
     Chunk,
+    CookieAckChunk,
     CookieEchoChunk,
     DataChunk,
     ErrorChunk,
@@ -1774,6 +1776,32 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(server._association_state, RTCSctpTransport.State.CLOSED)
 
     @asynctest
+    async def test_closed_not_restarted(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client.transport._register_data_receiver(client)
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            echo = CookieEchoChunk()
+            echo.body = dict(client._build_init_ack(1).params)[SCTP_STATE_COOKIE]
+
+            # A COOKIE ECHO bundled after an ABORT is discarded.
+            header = pack("!HHL", 5000, 5000, client._local_verification_tag)
+            data = bytes(AbortChunk()) + bytes(echo)
+            checksum = crc32c(header + b"\x00\x00\x00\x00" + data)
+            await client._handle_data(header + pack("<L", checksum) + data)
+            self.assertEqual(client._association_state, RTCSctpTransport.State.CLOSED)
+            self.assertEqual(sent, [])
+
+            # Later packets are no longer delivered.
+            self.assertIsNone(client.transport._data_receiver)
+
+    @asynctest
     async def test_get_timestamp(self) -> None:
         async with client_standalone() as client:
             # The timestamp reaches the peer, so it cannot be the monotonic clock.
@@ -2214,6 +2242,24 @@ class RTCSctpTransportTest(TestCase):
             client._sack_needed = False
 
     @asynctest
+    async def test_receive_forward_tsn_too_far(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+
+            # A TSN beyond the Gap Ack Block offsets is discarded.
+            chunk = ForwardTsnChunk()
+            chunk.cumulative_tsn = 0x10000
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 0)
+
+            # The last one which fits is accepted.
+            chunk.cumulative_tsn = 0xFFFF
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 0xFFFF)
+
+    @asynctest
     async def test_receive_forward_tsn_message_in_progress(self) -> None:
         received = []
 
@@ -2359,6 +2405,28 @@ class RTCSctpTransportTest(TestCase):
             self.assertNotEqual(chunks[0].initiate_tag, client._local_verification_tag)
 
     @asynctest
+    async def test_receive_cookie_echo_shutdown_ack_sent(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            echo = CookieEchoChunk()
+            echo.body = dict(client._build_init_ack(1).params)[SCTP_STATE_COOKIE]
+            await client._receive_chunk(ShutdownChunk())
+
+            # A duplicate COOKIE ECHO is acknowledged but the shutdown goes on.
+            await client._receive_chunk(echo)
+            self.assertIsInstance(sent[-1], CookieAckChunk)
+            self.assertEqual(
+                client._association_state, RTCSctpTransport.State.SHUTDOWN_ACK_SENT
+            )
+
+    @asynctest
     async def test_receive_init_shutdown_ack_sent(self) -> None:
         sent: list[Chunk] = []
 
@@ -2467,6 +2535,30 @@ class RTCSctpTransportTest(TestCase):
             chunk.streams = [(1, 0)]
             await client._receive_chunk(chunk)
             self.assertEqual(channel.readyState, "closing")
+
+    @asynctest
+    async def test_receive_reconfig_reset_partial_message(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            advertised_rwnd = client._advertised_rwnd
+
+            # The first fragment of a message is held for reassembly.
+            chunk = DataChunk(flags=SCTP_DATA_FIRST_FRAG)
+            chunk.stream_id = 1
+            chunk.tsn = 1
+            chunk.user_data = b"foo"
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd - 3)
+
+            # The reset discards the fragment and releases the receive window.
+            request = StreamResetOutgoingParam(
+                request_sequence=1, response_sequence=0, last_tsn=1, streams=[1]
+            )
+            await client._receive_reconfig_param(request)
+            self.assertEqual(client._inbound_streams, {})
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd)
 
     @asynctest
     async def test_receive_reconfig_reset_performed(self) -> None:
@@ -2905,6 +2997,26 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._flight_size, USERDATA_MAX_LENGTH)
 
     @asynctest
+    async def test_receive_sack_half_range(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+
+            # A TSN 2^31 after the last one sent was not sent either.
+            sack = SackChunk()
+            sack.cumulative_tsn = 2**31
+            await client._receive_chunk(sack)
+            self.assertIsInstance(sent[-1], AbortChunk)
+            self.assertEqual(client._association_state, RTCSctpTransport.State.CLOSED)
+
+    @asynctest
     async def test_receive_sack_invalid_gap(self) -> None:
         async with client_standalone() as client:
             client._advanced_peer_ack_tsn = 0
@@ -3005,6 +3117,28 @@ class RTCSctpTransportTest(TestCase):
             chunk2 = ShutdownCompleteChunk()
             await client._receive_chunk(chunk2)
             self.assertEqual(client._association_state, RTCSctpTransport.State.CLOSED)
+
+    @asynctest
+    async def test_receive_shutdown_before_established(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        for state in [
+            RTCSctpTransport.State.COOKIE_WAIT,
+            RTCSctpTransport.State.COOKIE_ECHOED,
+        ]:
+            with self.subTest(state=state):
+                sent.clear()
+                async with client_standalone() as client:
+                    client._send_chunk = capture_send_chunk  # type: ignore
+                    client._set_state(state)
+
+                    # The SHUTDOWN is discarded.
+                    await client._receive_chunk(ShutdownChunk())
+                    self.assertEqual(client._association_state, state)
+                    self.assertEqual(sent, [])
 
     @asynctest
     async def test_mark_received(self) -> None:

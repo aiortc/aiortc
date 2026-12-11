@@ -989,6 +989,9 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         # handle chunks
         for chunk in chunks:
+            # Chunks bundled after an ABORT are discarded.
+            if self.state == "closed":
+                return
             await self._receive_chunk(chunk)
 
         # send SACK if needed
@@ -1100,7 +1103,13 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         elif isinstance(chunk, AbortChunk):
             self.__log_debug("x Association was aborted by remote party")
             self._set_state(self.State.CLOSED)
-        elif isinstance(chunk, ShutdownChunk):
+        elif isinstance(chunk, ShutdownChunk) and self._association_state in (
+            self.State.ESTABLISHED,
+            self.State.SHUTDOWN_PENDING,
+            self.State.SHUTDOWN_RECEIVED,
+            self.State.SHUTDOWN_SENT,
+            self.State.SHUTDOWN_ACK_SENT,
+        ):
             self._t2_cancel()
             self._set_state(self.State.SHUTDOWN_RECEIVED)
             shutdown_ack = ShutdownAckChunk()
@@ -1192,7 +1201,15 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._t1_cancel()
             cookie_ack = CookieAckChunk()
             await self._send_chunk(cookie_ack)
-            self._set_state(self.State.ESTABLISHED)
+
+            # A duplicate COOKIE ECHO does not take a shutting down association
+            # back to ESTABLISHED (RFC 9260 section 5.2.4).
+            if self._association_state in (
+                self.State.CLOSED,
+                self.State.COOKIE_WAIT,
+                self.State.COOKIE_ECHOED,
+            ):
+                self._set_state(self.State.ESTABLISHED)
 
         elif (
             isinstance(chunk, InitAckChunk)
@@ -1243,6 +1260,10 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._set_state(self.State.CLOSED)
             self.__log_debug("x Could not establish association")
             return
+        else:
+            self.__log_debug(
+                "x %s discarded in state %s", chunk, self._association_state
+            )
 
     async def _receive_data_chunk(self, chunk: DataChunk) -> None:
         """
@@ -1280,6 +1301,16 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         # it's a duplicate
         if uint32_gte(self._last_received_tsn, chunk.cumulative_tsn):
+            return
+
+        # Like DATA, a TSN beyond the 16-bit Gap Ack Block offsets is not accepted
+        # (RFC 9260 section 6.2).
+        if uint32_gt(
+            chunk.cumulative_tsn, (self._last_received_tsn + 0xFFFF) % SCTP_TSN_MODULO
+        ):
+            self.__log_debug(
+                "x FORWARD TSN chunk TSN %d is too far ahead", chunk.cumulative_tsn
+            )
             return
 
         def is_obsolete(x: int) -> bool:
@@ -1341,7 +1372,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         highest_acked_tsn = (
             chunk.cumulative_tsn + max((end for _, end in chunk.gaps), default=0)
         ) % SCTP_TSN_MODULO
-        if uint32_gt(highest_acked_tsn, highest_sent_tsn):
+        # TSNs 2^31 apart compare neither way (RFC 1982 section 3.2).
+        if not uint32_gte(highest_sent_tsn, highest_acked_tsn):
             self.__log_debug("x SACK chunk acknowledges TSN %d", highest_acked_tsn)
             await self._abort()
             self._set_state(self.State.CLOSED)
@@ -1529,7 +1561,11 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
             # mark closed inbound streams
             for stream_id in request.streams:
-                self._inbound_streams.pop(stream_id, None)
+                inbound_stream = self._inbound_streams.pop(stream_id, None)
+                if inbound_stream is not None:
+                    self._advertised_rwnd += sum(
+                        len(chunk.user_data) for chunk in inbound_stream.reassembly
+                    )
 
                 # close data channel
                 channel = self._data_channels.get(stream_id)
@@ -1685,6 +1721,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._t2_cancel()
             self._t3_cancel()
             self.__state = "closed"
+            self.__transport._unregister_data_receiver(self)
 
             # close data channels
             for stream_id in list(self._data_channels.keys()):
