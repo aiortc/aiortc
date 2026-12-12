@@ -1027,6 +1027,28 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(server_channels[0].label, "chat")
 
     @asynctest
+    async def test_connect_then_client_creates_data_channel_with_non_ascii_label(
+        self,
+    ) -> None:
+        async with client_and_server() as (client, server):
+            server_channels = track_channels(server)
+
+            # Connect the client and the server.
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+            await wait_for_outcome(client, server)
+
+            # Open a data channel whose label and protocol are not ASCII.
+            channel = RTCDataChannel(
+                client, RTCDataChannelParameters(label="café", protocol="😀")
+            )
+            await asyncio.sleep(0.1)
+            self.assertEqual(channel.readyState, "open")
+            self.assertEqual(len(server_channels), 1)
+            self.assertEqual(server_channels[0].label, "café")
+            self.assertEqual(server_channels[0].protocol, "😀")
+
+    @asynctest
     async def test_connect_then_receive_message_and_close(self) -> None:
         async with client_and_server() as (client, server):
             server_channels = track_channels(server)
