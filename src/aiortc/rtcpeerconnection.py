@@ -740,8 +740,15 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         """
         Create a data channel with the given label.
 
+        :raises ValueError: If the label or protocol exceeds 65535 bytes in UTF-8.
         :rtype: :class:`RTCDataChannel`
         """
+        # Check the label and protocol lengths (W3C WebRTC section 6.1).
+        if len(label.encode("utf8")) > 65535:
+            raise ValueError("Data channel label cannot exceed 65535 bytes")
+        if len(protocol.encode("utf8")) > 65535:
+            raise ValueError("Data channel protocol cannot exceed 65535 bytes")
+
         if maxPacketLifeTime is not None and maxRetransmits is not None:
             raise ValueError("Cannot specify both maxPacketLifeTime and maxRetransmits")
 
