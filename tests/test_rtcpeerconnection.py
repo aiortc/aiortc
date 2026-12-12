@@ -4854,6 +4854,32 @@ a=rtpmap:8 PCMA/8000
         self.assertClosed(pc1)
         self.assertClosed(pc2)
 
+    @asynctest
+    async def test_create_datachannel_with_long_label_or_protocol(self) -> None:
+        pc = RTCPeerConnection()
+
+        # The limit is in bytes, and "é" takes two bytes in UTF-8.
+        too_long = "é" * 32768
+        with self.assertRaises(ValueError) as cm:
+            pc.createDataChannel(too_long)
+        self.assertEqual(
+            str(cm.exception), "Data channel label cannot exceed 65535 bytes"
+        )
+        with self.assertRaises(ValueError) as cm:
+            pc.createDataChannel("chat", protocol=too_long)
+        self.assertEqual(
+            str(cm.exception), "Data channel protocol cannot exceed 65535 bytes"
+        )
+        self.assertIsNone(pc.sctp)
+
+        # The longest label and protocol are accepted.
+        longest = "é" * 32767 + "a"
+        channel = pc.createDataChannel(longest, protocol=longest)
+        self.assertEqual(channel.label, longest)
+        self.assertEqual(channel.protocol, longest)
+
+        await pc.close()
+
     def test_create_datachannel_with_maxpacketlifetime_and_maxretransmits(self) -> None:
         pc = RTCPeerConnection()
         with self.assertRaises(ValueError) as cm:
