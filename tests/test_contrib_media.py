@@ -138,16 +138,16 @@ class MediaTestCase(CodecTestCase):
                 samples=audio_samples, pts=audio_pts, sample_rate=audio_rate
             )
             audio_pts += audio_samples
-            for packet in audio_stream.encode(audio_frame):
-                container.mux(packet)
+            for audio_packet in audio_stream.encode(audio_frame):
+                container.mux(audio_packet)
 
-            for packet in video_stream.encode(video_frame):
-                container.mux(packet)
+            for video_packet in video_stream.encode(video_frame):
+                container.mux(video_packet)
 
-        for packet in audio_stream.encode(None):
-            container.mux(packet)
-        for packet in video_stream.encode(None):
-            container.mux(packet)
+        for audio_packet in audio_stream.encode(None):
+            container.mux(audio_packet)
+        for video_packet in video_stream.encode(None):
+            container.mux(video_packet)
         container.close()
 
         return path
@@ -757,7 +757,7 @@ class MediaPlayerNoDecodeTest(MediaPlayerTest):
 class MediaRecorderTest(MediaTestCase):
     def assertAudioStream(self, stream: av.stream.Stream, codec_name: str) -> None:
         assert isinstance(stream, av.AudioStream)
-        self.assertEqual(stream.codec.name, codec_name)
+        self.assertEqual(stream.codec_context.codec.name, codec_name)
 
         self.assertGreater(get_stream_duration(stream), 0)
 
@@ -769,7 +769,7 @@ class MediaRecorderTest(MediaTestCase):
         height: int = 480,
     ) -> None:
         assert isinstance(stream, av.VideoStream)
-        self.assertEqual(stream.codec.name, codec_name)
+        self.assertEqual(stream.codec_context.codec.name, codec_name)
 
         self.assertGreater(get_stream_duration(stream), 0)
 
@@ -788,7 +788,7 @@ class MediaRecorderTest(MediaTestCase):
         # Check audio recording.
         with av.open(path, "r") as container:
             self.assertEqual(len(container.streams), 1)
-            self.assertIn(container.streams[0].codec.name, codec_names)
+            self.assertIn(container.streams[0].codec_context.codec.name, codec_names)
             self.assertGreater(get_stream_duration(container.streams[0]), 0)
 
     @asynctest
