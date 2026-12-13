@@ -532,6 +532,60 @@ class JitterBufferTest(TestCase):
         self.assertEqual(jbuffer._origin, 7)
         self.assertTrue(pli_flag)
 
+    def test_give_up(self) -> None:
+        """
+        Video jitter buffer, a missing packet is given up on without a new packet.
+        """
+        jbuffer = JitterBuffer(capacity=128, is_video=True)
+
+        # Packet 1 of the first frame is lost.
+        for packet in [
+            RtpPacket(sequence_number=0, timestamp=0),
+            RtpPacket(sequence_number=2, timestamp=0, marker=1),
+            RtpPacket(sequence_number=3, timestamp=3000, marker=1),
+        ]:
+            packet._data = b"%04d" % packet.sequence_number
+            pli_flag, frames = jbuffer.add(packet)
+            self.assertFrames(frames, [])
+            self.assertFalse(pli_flag)
+
+        # After exactly a second, the packet may still arrive.
+        pli_flag, frames = jbuffer.give_up(90000)
+        self.assertFrames(frames, [])
+        self.assertFalse(pli_flag)
+
+        pli_flag, frames = jbuffer.give_up(90001)
+        self.assertFrames(frames, [(b"0003", 3000)])
+        self.assertEqual(jbuffer._origin, 4)
+        self.assertTrue(pli_flag)
+
+        # There is nothing left to give up on.
+        pli_flag, frames = jbuffer.give_up(180000)
+        self.assertFrames(frames, [])
+        self.assertEqual(jbuffer._origin, 4)
+        self.assertFalse(pli_flag)
+
+    def test_give_up_no_gap(self) -> None:
+        """
+        Video jitter buffer, a frame which is not missing any packet is kept.
+        """
+        jbuffer = JitterBuffer(capacity=128, is_video=True)
+
+        # The sender pauses without setting the marker bit.
+        packet = RtpPacket(sequence_number=0, timestamp=0)
+        packet._data = b"0000"
+        jbuffer.add(packet)
+        pli_flag, frames = jbuffer.give_up(180000)
+        self.assertFrames(frames, [])
+        self.assertFalse(pli_flag)
+
+        # The frame is released once the sender resumes.
+        packet = RtpPacket(sequence_number=1, timestamp=270000)
+        packet._data = b"0001"
+        pli_flag, frames = jbuffer.add(packet)
+        self.assertFrames(frames, [(b"0000", 0)])
+        self.assertFalse(pli_flag)
+
     def test_pli_flag(self) -> None:
         """
         Video jitter buffer.
