@@ -3,8 +3,8 @@
 This file provides guidance to coding agents when working with code in
 this repository.
 
-Read and follow [CONTRIBUTING.md](CONTRIBUTING.md); its rules apply to
-agents as they do to human contributors.
+Read and follow @CONTRIBUTING.md; its rules apply to agents as they do
+to human contributors.
 
 You assist a human contributor, who remains responsible for every
 contribution:
