@@ -6026,6 +6026,92 @@ a=rtpmap:8 PCMA/8000
         await pc2.close()
 
     @asynctest
+    async def test_setRemoteDescription_duplicate_mid(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        pc1.addTrack(AudioStreamTrack())
+        pc1.addTrack(VideoStreamTrack())
+        offer = await pc1.createOffer()
+        mangled = RTCSessionDescription(
+            sdp=offer.sdp.replace("a=mid:1", "a=mid:0"), type=offer.type
+        )
+        with self.assertRaises(ValueError) as cm:
+            await pc2.setRemoteDescription(mangled)
+        self.assertEqual(str(cm.exception), "Duplicate MID in description")
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
+    async def test_setRemoteDescription_reoffer_media_mismatch(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        pc1.addTrack(AudioStreamTrack())
+        await pc1.setLocalDescription(await pc1.createOffer())
+        await pc2.setRemoteDescription(pc1.localDescription)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        await pc1.setRemoteDescription(pc2.localDescription)
+
+        offer = await pc1.createOffer()
+        mangled = RTCSessionDescription(
+            sdp=offer.sdp.replace("m=audio", "m=video"), type=offer.type
+        )
+        with self.assertRaises(ValueError) as cm:
+            await pc2.setRemoteDescription(mangled)
+        self.assertEqual(
+            str(cm.exception), "Media sections in offer do not match previous"
+        )
+
+        mangled = RTCSessionDescription(
+            sdp=offer.sdp.split("m=audio")[0], type=offer.type
+        )
+        with self.assertRaises(ValueError) as cm:
+            await pc2.setRemoteDescription(mangled)
+        self.assertEqual(
+            str(cm.exception), "Media sections in offer do not match previous"
+        )
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
+    async def test_setRemoteDescription_reoffer_recycled(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        pc1.addTrack(AudioStreamTrack())
+        pc1.addTrack(VideoStreamTrack())
+        await pc1.setLocalDescription(await pc1.createOffer())
+        await pc2.setRemoteDescription(pc1.localDescription)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        await pc1.setRemoteDescription(pc2.localDescription)
+
+        await pc1.getTransceivers()[1].stop()
+        await pc1.setLocalDescription(await pc1.createOffer())
+        await pc2.setRemoteDescription(pc1.localDescription)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        await pc1.setRemoteDescription(pc2.localDescription)
+
+        # recycle the rejected video section for audio with a new MID
+        offer = await pc1.createOffer()
+        session, audio, video = re.split(r"(?=^m=)", offer.sdp, flags=re.M)
+        recycled = audio.replace("a=mid:0", "a=mid:2")
+        await pc2.setRemoteDescription(
+            RTCSessionDescription(
+                sdp=session.replace("BUNDLE 0", "BUNDLE 0 2") + audio + recycled,
+                type=offer.type,
+            )
+        )
+        self.assertEqual(
+            [t.mid for t in pc2.getTransceivers() if not t.stopped], ["0", "2"]
+        )
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
     async def test_setRemoteDescription_with_invalid_dtls_setup_for_answer(
         self,
     ) -> None:

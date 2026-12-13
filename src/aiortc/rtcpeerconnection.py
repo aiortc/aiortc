@@ -1556,7 +1556,7 @@ class RTCPeerConnection(AsyncIOEventEmitter):
     def __validate_description(
         self, description: sdp.SessionDescription, is_local: bool
     ) -> None:
-        # check description is compatible with signaling state
+        # Check the description is compatible with the signaling state.
         if is_local:
             if description.type == "offer":
                 if self.signalingState not in ["stable", "have-local-offer"]:
@@ -1606,11 +1606,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             if media.kind in ["audio", "video"] and is_rejected(media):
                 continue
 
-            # check ICE credentials were provided
+            # Check ICE credentials were provided.
             if not media.ice.usernameFragment or not media.ice.password:
                 raise ValueError("ICE username fragment or password is missing")
 
-            # check DTLS role is allowed
+            # Check the DTLS role is allowed.
             if description.type in ["answer", "pranswer"] and media.dtls.role not in [
                 "client",
                 "server",
@@ -1619,11 +1619,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                     "DTLS setup attribute must be 'active' or 'passive' for an answer"
                 )
 
-            # check RTCP mux is used
+            # Check RTCP mux is used.
             if media.kind in ["audio", "video"] and not media.rtcp_mux:
                 raise ValueError("RTCP mux is not enabled")
 
-        # check the number of media section matches
+        # Check the number of media sections matches.
         if description.type in ["answer", "pranswer"]:
             offer = (
                 self.__remoteDescription() if is_local else self.__localDescription()
@@ -1634,3 +1634,36 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             ]
             if answer_media != offer_media:
                 raise ValueError("Media sections in answer do not match offer")
+
+        # Reject duplicate MIDs.
+        mids = [
+            media.rtp.muxId
+            for media in description.media
+            if media.rtp.muxId and not is_rejected(media)
+        ]
+        if len(set(mids)) != len(mids):
+            raise ValueError("Duplicate MID in description")
+
+        # A re-offer keeps the media sections, except rejected ones which may be
+        # recycled (RFC 8829 section 5.2.2).
+        if description.type == "offer":
+            previous = [
+                d for d in [self.__localDescription(), self.__remoteDescription()] if d
+            ]
+            if previous:
+                rejected = {
+                    i
+                    for d in previous
+                    for i, media in enumerate(d.media)
+                    if is_rejected(media)
+                }
+                if len(description.media) < len(previous[0].media):
+                    raise ValueError("Media sections in offer do not match previous")
+                for i, media in enumerate(previous[0].media):
+                    new = description.media[i]
+                    if i in rejected and not is_rejected(new):
+                        continue
+                    if (new.kind, new.rtp.muxId) != (media.kind, media.rtp.muxId):
+                        raise ValueError(
+                            "Media sections in offer do not match previous"
+                        )
