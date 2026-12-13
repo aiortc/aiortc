@@ -96,33 +96,53 @@ class JitterBuffer:
         self._packets[pos] = packet
         frames += self._remove_frames(keep=self._keep)
 
-        # Give up on a missing video packet whose retransmission is overdue.
-        while self._is_video and self._is_overdue(packet):
-            # Remove the frame of the first missing packet, which precedes this one.
-            gap = 0
-            while self._packets[(self._origin + gap) % self._capacity] is not None:
-                gap += 1
-            self.smart_remove(gap + 1)
-            pli_flag = True
-            frames += self._remove_frames(keep=self._keep)
+        # A packet which left the buffer has no missing packet before it.
+        if self._is_video and self._packets[pos] is packet:
+            gave_up, released = self.give_up(packet.timestamp)
+            pli_flag = pli_flag or gave_up
+            frames += released
 
         return pli_flag, frames
 
-    def _is_overdue(self, packet: RtpPacket) -> bool:
+    def give_up(self, timestamp: int) -> tuple[bool, list[JitterFrame]]:
         """
-        Check whether a packet which was just added is more than `MAX_VIDEO_WAIT`
-        newer than the oldest packet held.
-        """
-        # A packet which left the buffer has no missing packet before it.
-        if self._packets[packet.sequence_number % self._capacity] is not packet:
-            return False
+        Give up on the missing video packets whose retransmission is overdue at
+        the given RTP timestamp, and release the frames which waited for them.
 
-        # Find the oldest packet, which is at worst this one.
-        count = 0
-        while self._packets[(self._origin + count) % self._capacity] is None:
-            count += 1
-        oldest = self._packets[(self._origin + count) % self._capacity]
-        return uint32_gt(packet.timestamp, uint32_add(oldest.timestamp, MAX_VIDEO_WAIT))
+        Returns whether a PLI should be sent because packets were dropped, and
+        the released frames in order.
+        """
+        frames: list[JitterFrame] = []
+        pli_flag = False
+        while (gap := self._find_overdue_gap(timestamp)) is not None:
+            # Remove the frame of the missing packet.
+            self.smart_remove(gap + 1)
+            pli_flag = True
+            frames += self._remove_frames(keep=self._keep)
+        return pli_flag, frames
+
+    def _find_overdue_gap(self, timestamp: int) -> Optional[int]:
+        """
+        Find the position of the first missing packet, if a packet is held after
+        it and the oldest packet held is more than `MAX_VIDEO_WAIT` old.
+        """
+        gap = None
+        oldest = None
+        for count in range(self._capacity):
+            packet = self._packets[(self._origin + count) % self._capacity]
+            if packet is None:
+                if gap is None:
+                    gap = count
+                continue
+            if oldest is None:
+                oldest = packet
+                if not uint32_gt(
+                    timestamp, uint32_add(oldest.timestamp, MAX_VIDEO_WAIT)
+                ):
+                    return None
+            if gap is not None:
+                return gap
+        return None
 
     def _remove_frames(self, keep: int) -> list[JitterFrame]:
         """

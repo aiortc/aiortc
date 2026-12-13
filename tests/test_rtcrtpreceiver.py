@@ -31,6 +31,7 @@ from aiortc.rtcrtpreceiver import (
 from aiortc.rtp import (
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
+    RtcpByePacket,
     RtcpPacket,
     RtcpRrPacket,
     RtcpSdesPacket,
@@ -156,7 +157,7 @@ class NackGeneratorTest(TestCase):
             missed = generator.add(packet)
             self.assertEqual(missed, False)
 
-        self.assertEqual(generator.missing, set())
+        self.assertEqual(set(generator.missing), set())
 
     def test_with_loss(self) -> None:
         generator = NackGenerator()
@@ -168,12 +169,12 @@ class NackGeneratorTest(TestCase):
             missed = generator.add(packet)
             self.assertEqual(missed, packet.sequence_number == 2)
 
-        self.assertEqual(generator.missing, set([1]))
+        self.assertEqual(set(generator.missing), set([1]))
 
         # late arrival
         missed = generator.add(missing)
         self.assertEqual(missed, False)
-        self.assertEqual(generator.missing, set())
+        self.assertEqual(set(generator.missing), set())
 
     def test_with_loss_truncate(self) -> None:
         generator = NackGenerator()
@@ -182,10 +183,40 @@ class NackGeneratorTest(TestCase):
 
         generator.add(packets[0])
         generator.add(packets[size + 1])
-        self.assertEqual(generator.missing, set(range(1, size + 1)))
+        self.assertEqual(set(generator.missing), set(range(1, size + 1)))
 
         generator.add(packets[2 * size + 2])
-        self.assertEqual(generator.missing, set(range(size + 2, 2 * size + 2)))
+        self.assertEqual(set(generator.missing), set(range(size + 2, 2 * size + 2)))
+
+    @patch("time.monotonic")
+    def test_retry(self, mock_monotonic: MagicMock) -> None:
+        generator = NackGenerator()
+
+        # There is nothing to request before a packet is missing.
+        mock_monotonic.return_value = 0.0
+        self.assertFalse(generator.retry())
+        packets = create_rtp_packets(5, 0)
+        generator.add(packets[0])
+        self.assertTrue(generator.add(packets[2]))
+
+        # Another missing packet restarts the retry interval.
+        mock_monotonic.return_value = 0.125
+        self.assertFalse(generator.retry())
+        self.assertTrue(generator.add(packets[4]))
+
+        for now, retry, missing in [
+            (0.25, False, {1, 3}),
+            (0.375, True, {1, 3}),
+            (0.5, False, {1, 3}),
+            (0.625, True, {1, 3}),
+            # A packet is no longer requested once it has been missing for a second.
+            (1.125, True, {3}),
+            (1.5, False, set()),
+        ]:
+            with self.subTest(now=now):
+                mock_monotonic.return_value = now
+                self.assertEqual(generator.retry(), retry)
+                self.assertEqual(set(generator.missing), missing)
 
 
 class StreamStatisticsTest(TestCase):
@@ -431,6 +462,18 @@ class RTCRtpReceiverTest(CodecTestCase):
             self.assertEqual(receiver.transport._rtp_router.receivers, set())
 
     @asynctest
+    async def test_stop_tasks(self) -> None:
+        async with create_receiver("video") as receiver:
+            receiver._track = RemoteStreamTrack(kind="video")
+            tasks = asyncio.all_tasks()
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+            self.assertGreater(len(asyncio.all_tasks()), len(tasks))
+
+            await receiver.stop()
+            self.assertEqual(asyncio.all_tasks(), tasks)
+
+    @asynctest
     async def test_rtp_and_rtcp(self) -> None:
         async with create_receiver("audio") as receiver:
             receiver._track = RemoteStreamTrack(kind="audio")
@@ -591,6 +634,227 @@ class RTCRtpReceiverTest(CodecTestCase):
                     await receiver.track.recv(), av.VideoFrame
                 )
                 self.assertEqual(frame.pts, packet.timestamp)
+
+    @asynctest
+    async def test_rtp_silence_after_loss(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append(media_ssrc)
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # Packet 1 is lost, then the sender falls silent after a keyframe.
+            packets = create_rtp_video_packets(
+                self, codec=VP8_CODEC, frames=5, keyframes=[3]
+            )
+            with patch("time.monotonic", return_value=0.0):
+                for packet in [packets[0]] + packets[2:]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # Packet 1 is given up on after a second.
+            with patch("time.monotonic", return_value=0.9):
+                await receiver._retry_feedback()
+            [inbound_rtp] = stats_of_type(
+                await receiver.getStats(), RTCInboundRtpStreamStats
+            )
+            self.assertEqual(inbound_rtp.framesDropped, 0)
+            with patch("time.monotonic", return_value=1.0):
+                await receiver._retry_feedback()
+            [inbound_rtp] = stats_of_type(
+                await receiver.getStats(), RTCInboundRtpStreamStats
+            )
+            self.assertEqual(inbound_rtp.framesDropped, 1)
+
+            # The frames are decoded from the keyframe, so there is no need for a PLI.
+            for packet in [packets[0], packets[3], packets[4]]:
+                frame = self.ensureIsInstance(
+                    await receiver.track.recv(), av.VideoFrame
+                )
+                self.assertEqual(frame.pts, packet.timestamp)
+            self.assertEqual(pli, [])
+
+    @asynctest
+    async def test_rtp_silence_after_loss_without_keyframe(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append((time.monotonic(), media_ssrc))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # Packet 1 is lost, then the sender falls silent.
+            packets = create_rtp_video_packets(self, codec=VP8_CODEC, frames=3)
+            with patch("time.monotonic", return_value=0.0):
+                for packet in [packets[0], packets[2]]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # A PLI is sent when packet 1 is given up on. It is repeated every second
+            # until the sender has been silent for 5 seconds.
+            for i in range(0, 80):
+                with patch("time.monotonic", return_value=i / 8):
+                    await receiver._retry_feedback()
+            self.assertEqual(
+                pli, [(1.125, 1234), (2.125, 1234), (3.125, 1234), (4.125, 1234)]
+            )
+
+    @asynctest
+    async def test_rtp_silence_after_retransmission(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append(media_ssrc)
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(
+                RTCRtpReceiveParameters(
+                    codecs=[
+                        VP8_CODEC,
+                        RTCRtpCodecParameters(
+                            mimeType="video/rtx",
+                            clockRate=90000,
+                            payloadType=101,
+                            parameters={"apt": 100},
+                        ),
+                    ],
+                    encodings=[
+                        RTCRtpDecodingParameters(
+                            ssrc=1234,
+                            payloadType=100,
+                            rtx=RTCRtpRtxParameters(ssrc=2345),
+                        )
+                    ],
+                )
+            )
+
+            # Packets 1 and 2 are lost, then the sender falls silent.
+            packets = create_rtp_video_packets(self, codec=VP8_CODEC, frames=4)
+            with patch("time.monotonic", return_value=0.0):
+                for packet in [packets[0], packets[3]]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # Only packet 2 is retransmitted, which is not a sign of new media.
+            packet = wrap_rtx(
+                packets[2], payload_type=101, sequence_number=0, ssrc=2345
+            )
+            with patch("time.monotonic", return_value=0.5):
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=500)
+
+            # Packet 1 is still given up on after a second.
+            with patch("time.monotonic", return_value=1.0):
+                await receiver._retry_feedback()
+            self.assertEqual(pli, [1234])
+
+    @asynctest
+    async def test_rtp_retry_nack(self) -> None:
+        nacks = []
+
+        async def mock_send_rtcp_nack(media_ssrc: int, lost: list[int]) -> None:
+            nacks.append((media_ssrc, lost))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_nack = mock_send_rtcp_nack  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+            packets = create_rtp_video_packets(self, codec=VP8_CODEC, frames=3)
+
+            # Nothing is requested before a packet is received.
+            await receiver._retry_feedback()
+            self.assertEqual(nacks, [])
+
+            # The missing packet is requested again by the feedback task.
+            with (
+                patch("aiortc.rtcrtpreceiver.FEEDBACK_CHECK_INTERVAL", 0.01),
+                patch("aiortc.rtcrtpreceiver.NACK_RETRY_INTERVAL", 0.01),
+            ):
+                await receiver._handle_rtp_packet(packets[0], arrival_time_ms=0)
+                await receiver._handle_rtp_packet(packets[2], arrival_time_ms=0)
+                self.assertEqual(nacks, [(1234, [1])])
+                await asyncio.sleep(0.3)
+            self.assertGreater(len(nacks), 2)
+            self.assertEqual(nacks, [(1234, [1])] * len(nacks))
+
+            # Once the packet is received, it is no longer requested.
+            await receiver._handle_rtp_packet(packets[1], arrival_time_ms=0)
+            nacks.clear()
+            with patch("time.monotonic", return_value=time.monotonic() + 0.5):
+                await receiver._retry_feedback()
+            self.assertEqual(nacks, [])
+
+    @asynctest
+    async def test_rtp_retry_nack_disabled(self) -> None:
+        nacks = []
+
+        async def mock_send_rtcp_nack(media_ssrc: int, lost: list[int]) -> None:
+            nacks.append((media_ssrc, lost))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_nack = mock_send_rtcp_nack  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+            packets = create_rtp_video_packets(self, codec=VP8_CODEC, frames=3)
+            with patch("time.monotonic", return_value=0.0):
+                await receiver._handle_rtp_packet(packets[0], arrival_time_ms=0)
+                await receiver._handle_rtp_packet(packets[2], arrival_time_ms=0)
+            self.assertEqual(nacks, [(1234, [1])])
+
+            # A disabled receiver discards packets, so it does not request any.
+            receiver._enabled = False
+            with patch("time.monotonic", return_value=0.5):
+                await receiver._retry_feedback()
+            self.assertEqual(nacks, [(1234, [1])])
+
+            # After a BYE, there is nothing left to receive.
+            receiver._enabled = True
+            await receiver._handle_rtcp_packet(RtcpByePacket(sources=[1234]))
+            with patch("time.monotonic", return_value=0.5):
+                await receiver._retry_feedback()
+            self.assertEqual(nacks, [(1234, [1])])
+
+    @asynctest
+    async def test_rtp_retry_pli(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append((time.monotonic(), media_ssrc))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # The stream does not start with a keyframe.
+            packets = create_rtp_video_packets(
+                self, codec=VP8_CODEC, frames=3, keyframes=[2]
+            )
+            with patch("time.monotonic", return_value=0.0):
+                await receiver._handle_rtp_packet(packets[1], arrival_time_ms=0)
+            self.assertEqual(pli, [(0.0, 1234)])
+
+            # The start of a keyframe arrives.
+            packets[2].marker = 0
+            with patch("time.monotonic", return_value=0.75):
+                await receiver._handle_rtp_packet(packets[2], arrival_time_ms=750)
+
+            # The PLI is only repeated once the sender has been silent for a second.
+            for now in [1.0, 1.5, 1.75]:
+                with patch("time.monotonic", return_value=now):
+                    await receiver._retry_feedback()
+            self.assertEqual(pli, [(0.0, 1234), (1.75, 1234)])
 
     @asynctest
     async def test_rtp_audio_decode_error(self) -> None:
