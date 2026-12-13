@@ -5,6 +5,7 @@ from unittest import TestCase
 
 import av
 from aiortc.codecs import get_decoder, get_encoder
+from aiortc.codecs.base import PACKET_MAX
 from aiortc.codecs.h264 import (
     H264Decoder,
     H264Encoder,
@@ -156,7 +157,7 @@ class H264Test(CodecTestCase):
         frame = self.create_video_frame(width=640, height=480, pts=0)
         packages, timestamp = encoder.encode(frame)
         self.assertGreaterEqual(len(packages), 1)
-        self.assertTrue(len(packages[0]) < 1300)
+        self.assertTrue(len(packages[0]) < PACKET_MAX)
         self.assertEqual(timestamp, 0)
 
         # change target bitrate
@@ -166,7 +167,7 @@ class H264Test(CodecTestCase):
         frame = self.create_video_frame(width=640, height=480, pts=3000)
         packages, timestamp = encoder.encode(frame)
         self.assertGreaterEqual(len(packages), 1)
-        self.assertTrue(len(packages[0]) < 1300)
+        self.assertTrue(len(packages[0]) < PACKET_MAX)
         self.assertEqual(timestamp, 3000)
 
     def test_roundtrip_1280_720(self) -> None:
@@ -228,22 +229,50 @@ class H264Test(CodecTestCase):
         packetize_packages = H264Encoder._packetize(packages)
         self.assertListEqual(packages, packetize_packages)
 
-        packages = [bytes([0xFF]) * 1300]
+        packages = [bytes([0xFF]) * PACKET_MAX]
         packetize_packages = H264Encoder._packetize(packages)
         self.assertListEqual(packages, packetize_packages)
 
     def test_packetize_one_big(self) -> None:
+        packages = [bytes([0xFF]) * (PACKET_MAX + 1)]
+        packetize_packages = H264Encoder._packetize(packages)
+        self.assertEqual(len(packetize_packages), 2)
+        self.assertEqual(packetize_packages[0][0] & 0x1F, 28)
+        self.assertEqual(packetize_packages[1][0] & 0x1F, 28)
+        for package in packetize_packages:
+            self.assertLessEqual(len(package), PACKET_MAX)
+
         packages = [bytes([0xFF, 0xFF] * 1000)]
         packetize_packages = H264Encoder._packetize(packages)
         self.assertEqual(len(packetize_packages), 2)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 28)
         self.assertEqual(packetize_packages[1][0] & 0x1F, 28)
+        for package in packetize_packages:
+            self.assertLessEqual(len(package), PACKET_MAX)
 
     def test_packetize_two_small(self) -> None:
         packages = [bytes([0x01, 0xFF]), bytes([0xFF, 0xFF])]
         packetize_packages = H264Encoder._packetize(packages)
         self.assertEqual(len(packetize_packages), 1)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
+
+        # STAP-A aggregates two NAL units when the result fits in PACKET_MAX
+        # (1-byte STAP-A header plus 2-byte length prefix per NAL unit).
+        first_len = PACKET_MAX // 2 - 3
+        second_len = PACKET_MAX - 5 - first_len
+        nalu1 = bytes([0x01]) + bytes(first_len - 1)
+        nalu2 = bytes([0x01]) + bytes(second_len - 1)
+        packetize_packages = H264Encoder._packetize([nalu1, nalu2])
+        self.assertEqual(len(packetize_packages), 1)
+        self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
+        self.assertEqual(len(packetize_packages[0]), PACKET_MAX)
+
+        # One byte over PACKET_MAX splits them into separate packets.
+        nalu2_over = nalu2 + b"\x00"
+        packetize_packages = H264Encoder._packetize([nalu1, nalu2_over])
+        self.assertEqual(packetize_packages, [nalu1, nalu2_over])
+        for package in packetize_packages:
+            self.assertLessEqual(len(package), PACKET_MAX)
 
     def test_packetize_multiple_small(self) -> None:
         packages = [bytes([0x01, 0xFF])] * 9

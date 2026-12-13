@@ -5,9 +5,17 @@ from struct import pack
 from unittest.mock import MagicMock, patch
 
 from aiortc import MediaStreamTrack
-from aiortc.codecs import PCMA_CODEC, PCMU_CODEC
+from aiortc.codecs import HEADER_EXTENSIONS, PCMA_CODEC, PCMU_CODEC
+from aiortc.codecs.base import PACKET_MAX, VIDEO_MAX_DATAGRAM_LENGTH
+from aiortc.codecs.h264 import FU_A_HEADER_SIZE
 from aiortc.exceptions import InvalidStateError
-from aiortc.mediastreams import AudioStreamTrack, VideoStreamTrack
+from aiortc.mediastreams import (
+    VIDEO_TIME_BASE,
+    AudioStreamTrack,
+    MediaStreamError,
+    VideoStreamTrack,
+)
+from aiortc.rtcdtlstransport import SRTP_AES128_CM_SHA1_80
 from aiortc.rtcrtpparameters import (
     RTCRtcpParameters,
     RTCRtpCapabilities,
@@ -43,6 +51,7 @@ from aiortc.stats import (
 )
 from aiortc.utils import uint16_add, uint32_add
 from av import AudioFrame
+from av.packet import Packet
 
 from tests.test_mediastreams import VideoPacketStreamTrack
 
@@ -1140,6 +1149,107 @@ class RTCRtpSenderTest(TestCase):
             self.assertEqual(packet.marker, 1)
 
             await sender.stop()
+
+    @asynctest
+    async def test_video_datagram_size(self) -> None:
+        """
+        Encrypted video SRTP datagrams, including header extensions and RTX
+        retransmissions, fit within the safe path MTU.
+        """
+
+        class LargeVideoPacketTrack(MediaStreamTrack):
+            kind = "video"
+
+            def __init__(self) -> None:
+                super().__init__()
+                self._frames = [
+                    # A 1300-byte NAL unit (the old PACKET_MAX) plus a larger
+                    # frame that produces exact full-size packets in both VP8
+                    # and H.264 FU-A.
+                    b"\x00\x00\x00\x01\x65" + bytes(1299),
+                    b"\x00\x00\x00\x01\x65"
+                    + bytes(2 * (PACKET_MAX - FU_A_HEADER_SIZE)),
+                ]
+                self._pts = 0
+
+            async def recv(self) -> Packet:
+                if not self._frames:
+                    raise MediaStreamError
+                data = self._frames.pop(0)
+                packet = Packet(len(data))
+                packet.update(data)
+                packet.pts = self._pts
+                packet.time_base = VIDEO_TIME_BASE
+                self._pts += 3000
+                return packet
+
+        for codec in (VP8_CODEC, H264_CODEC):
+            with self.subTest(codec=codec.name):
+                rtx_codec = RTCRtpCodecParameters(
+                    mimeType="video/rtx",
+                    clockRate=90000,
+                    payloadType=codec.payloadType + 1,
+                    parameters={"apt": codec.payloadType},
+                )
+                datagrams: list[bytes] = []
+                sent_rtp: asyncio.Queue[RtpPacket] = asyncio.Queue()
+
+                async with dummy_dtls_transport_pair() as (local_transport, _):
+                    srtp_profile = local_transport._ssl.get_selected_srtp_profile()
+                    tag_overhead_diff = (
+                        6
+                        if srtp_profile == SRTP_AES128_CM_SHA1_80.openssl_profile
+                        else 0
+                    )
+                    expected_max = VIDEO_MAX_DATAGRAM_LENGTH - tag_overhead_diff
+
+                    orig_ice_send = local_transport.transport._send
+                    orig_send_rtp = local_transport._send_rtp
+
+                    async def spy_ice_send(data: bytes) -> None:
+                        datagrams.append(data)
+                        await orig_ice_send(data)
+
+                    async def spy_send_rtp(data: bytes) -> None:
+                        if not is_rtcp(data):
+                            await sent_rtp.put(RtpPacket.parse(data))
+                        await orig_send_rtp(data)
+
+                    local_transport.transport._send = spy_ice_send
+                    local_transport._send_rtp = spy_send_rtp  # type: ignore
+
+                    sender = RTCRtpSender(LargeVideoPacketTrack(), local_transport)
+                    await sender.send(
+                        RTCRtpSendParameters(
+                            codecs=[codec, rtx_codec],
+                            headerExtensions=HEADER_EXTENSIONS["video"],
+                            muxId="0",
+                        )
+                    )
+
+                    # Wait for both frames to be sent and retransmit their
+                    # first (full-size) packets over RTX.
+                    first_packets: list[RtpPacket] = []
+                    for _ in range(2):
+                        first = await asyncio.wait_for(sent_rtp.get(), timeout=2)
+                        first_packets.append(first)
+                        packet = first
+                        while not packet.marker:
+                            packet = await asyncio.wait_for(sent_rtp.get(), timeout=2)
+
+                    for first in first_packets:
+                        before_rtx = len(datagrams)
+                        await sender._retransmit(first.sequence_number)
+                        await asyncio.wait_for(sent_rtp.get(), timeout=2)
+                        self.assertGreater(len(datagrams), before_rtx)
+
+                    await sender.stop()
+
+                for datagram in datagrams:
+                    self.assertLessEqual(len(datagram), VIDEO_MAX_DATAGRAM_LENGTH)
+                # Full-size RTX packets fill the datagram budget for the
+                # negotiated SRTP profile.
+                self.assertIn(expected_max, [len(d) for d in datagrams])
 
 
 class RtpTimelineTest(TestCase):
