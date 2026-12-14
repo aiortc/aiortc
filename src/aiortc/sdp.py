@@ -351,6 +351,7 @@ class MediaDescription:
         self.rtcp_port: Optional[int] = None
         self.rtcp_host: Optional[str] = None
         self.rtcp_mux = False
+        self.rtcp_xr: Optional[list[str]] = None
 
         # ssrc
         self.ssrc: list[SsrcDescription] = []
@@ -402,6 +403,8 @@ class MediaDescription:
             lines.append(line)
             if self.rtcp_mux:
                 lines.append("a=rtcp-mux")
+        if self.rtcp_xr is not None:
+            lines.append(f"a=rtcp-xr:{' '.join(self.rtcp_xr)}")
 
         for group in self.ssrc_group:
             lines.append(f"a=ssrc-group:{group}")
@@ -477,6 +480,7 @@ class SessionDescription:
         ice_options = None
         ice_password = None
         ice_usernameFragment = None
+        rtcp_xr = None
 
         def find_codec(pt: int) -> Optional[RTCRtpCodecParameters]:
             return next(
@@ -517,6 +521,8 @@ class SessionDescription:
                     parse_group(session.group, value)
                 elif attr == "msid-semantic":
                     parse_group(session.msid_semantic, value)
+                elif attr == "rtcp-xr":
+                    rtcp_xr = value.split()
                 elif attr == "setup":
                     dtls_role = dtls_role_from_sdp(value)
 
@@ -554,6 +560,7 @@ class SessionDescription:
                 password=ice_password,
             )
             current_media.ice_options = ice_options
+            current_media.rtcp_xr = rtcp_xr
             session.media.append(current_media)
 
             for line in media_lines[1:]:
@@ -625,6 +632,9 @@ class SessionDescription:
                             current_media.rtcp_host = ipaddress_from_sdp(bits[1])
                     elif attr == "rtcp-mux":
                         current_media.rtcp_mux = True
+                    elif attr == "rtcp-xr":
+                        # This replaces a session-level value (RFC 3611 section 5.1).
+                        current_media.rtcp_xr = value.split()
                     elif attr == "setup":
                         current_media.dtls.role = dtls_role_from_sdp(value)
                     elif attr in DIRECTIONS:

@@ -1,6 +1,7 @@
 import asyncio
 import fractions
 import itertools
+import time
 from struct import pack
 from unittest.mock import MagicMock, patch
 
@@ -32,6 +33,7 @@ from aiortc.rtp import (
     RtcpSdesPacket,
     RtcpSenderInfo,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     is_rtcp,
     pack_remb_fci,
@@ -677,6 +679,79 @@ class RTCRtpSenderTest(TestCase):
                 outbound_rtp.bytesSent,
                 sum(len(p.payload) - (2 if p.ssrc == 2345 else 0) for p in sent),
             )
+
+    @patch("aiortc.rtcrtpsender.random")
+    @asynctest
+    async def test_rtcp_round_trip_time(self, mock_random: MagicMock) -> None:
+        # Send RTCP every 0.5 seconds.
+        mock_random.random.return_value = 0
+        reports: asyncio.Queue[list[AnyRtcpPacket]] = asyncio.Queue()
+
+        async def mock_send_rtcp(packets: list[AnyRtcpPacket]) -> None:
+            if isinstance(packets[0], RtcpSrPacket):
+                await reports.put(packets)
+
+        async def next_report() -> list[AnyRtcpPacket]:
+            return await asyncio.wait_for(reports.get(), timeout=2)
+
+        async def request(ssrc: int, lrr: int) -> None:
+            # The middle 32 bits of the NTP timestamp identify the request.
+            await sender._handle_rtcp_packet(
+                RtcpXrPacket(ssrc=ssrc, ntp_timestamp=0xAAAA << 48 | lrr << 16 | 0xBBBB)
+            )
+
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+            sender._rcvr_rtt = True
+            sender._send_rtcp = mock_send_rtcp  # type: ignore
+            await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC]))
+
+            # SSRC 1234 reports on our stream.
+            await sender._handle_rtcp_packet(
+                RtcpRrPacket(
+                    ssrc=1234,
+                    reports=[
+                        RtcpReceiverInfo(
+                            ssrc=sender._ssrc,
+                            fraction_lost=0,
+                            packets_lost=0,
+                            highest_sequence=0,
+                            jitter=0,
+                            lsr=0,
+                            dlsr=0,
+                        )
+                    ],
+                )
+            )
+            [report] = await next_report()
+            self.assertIsInstance(report, RtcpSrPacket)
+
+            # Check its last request is answered, but not one for another stream.
+            await request(1234, lrr=1)
+            await request(1234, lrr=0x11223344)
+            await request(2345, lrr=3)
+            _, packet = await next_report()
+            xr = self.ensureIsInstance(packet, RtcpXrPacket)
+            self.assertEqual(xr.ssrc, sender._ssrc)
+            [info] = xr.dlrr
+            self.assertEqual((info.ssrc, info.lrr), (1234, 0x11223344))
+            self.assertTrue(0 < info.dlrr < 2 * 65536)
+
+            # Check a request is only answered once.
+            self.assertEqual(len(await next_report()), 1)
+
+            # Check a delay which does not fit in 32 bits is not reported.
+            with patch("time.monotonic", return_value=time.monotonic() - 65536):
+                await request(1234, lrr=4)
+            self.assertEqual(len(await next_report()), 1)
+
+            # Check requests are ignored unless we signalled that we answer them.
+            sender._rcvr_rtt = False
+            await request(1234, lrr=5)
+            self.assertEqual(len(await next_report()), 1)
+
+            # clean shutdown
+            await sender.stop()
 
     @patch("aiortc.rtcrtpsender.clock.current_ntp_time")
     @patch("aiortc.rtcrtpsender.random")

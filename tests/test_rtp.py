@@ -7,12 +7,14 @@ from aiortc import rtp
 from aiortc.rtcrtpparameters import RTCRtpHeaderExtensionParameters, RTCRtpParameters
 from aiortc.rtp import (
     RtcpByePacket,
+    RtcpDlrrInfo,
     RtcpPacket,
     RtcpPsfbPacket,
     RtcpRrPacket,
     RtcpRtpfbPacket,
     RtcpSdesPacket,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     clamp_packets_lost,
     pack_header_extensions,
@@ -280,6 +282,68 @@ class RtcpPacketTest(TestCase):
         with self.assertRaises(ValueError) as cm:
             RtcpPacket.parse(data)
         self.assertEqual(str(cm.exception), "RTCP RTP feedback length is invalid")
+
+    def test_xr_dlrr(self) -> None:
+        data = (
+            b"\x80\xcf\x00\x08\x00\x00\x04\xd2"
+            + b"\x05\x00\x00\x06"
+            + b"\x00\x00\x09\x29\x11\x22\x33\x44\x00\x01\x00\x00"
+            + b"\x00\x00\x0d\x80\x00\x00\x00\x00\x00\x00\x00\x00"
+        )
+        [packet] = RtcpPacket.parse(data)
+        self.assertEqual(
+            packet,
+            RtcpXrPacket(
+                ssrc=1234,
+                dlrr=[
+                    RtcpDlrrInfo(ssrc=2345, lrr=0x11223344, dlrr=65536),
+                    RtcpDlrrInfo(ssrc=3456, lrr=0, dlrr=0),
+                ],
+            ),
+        )
+        self.assertEqual(bytes(packet), data)
+
+    def test_xr_rrtr(self) -> None:
+        data = (
+            b"\x80\xcf\x00\x04\x00\x00\x04\xd2"
+            + b"\x04\x00\x00\x02\x01\x23\x45\x67\x89\xab\xcd\xef"
+        )
+        [packet] = RtcpPacket.parse(data)
+        self.assertEqual(
+            packet, RtcpXrPacket(ssrc=1234, ntp_timestamp=0x0123456789ABCDEF)
+        )
+        self.assertEqual(bytes(packet), data)
+
+    def test_xr_other_blocks(self) -> None:
+        # Blocks of other types are skipped, including ones without any contents.
+        data = (
+            b"\x80\xcf\x00\x07\x00\x00\x04\xd2"
+            + b"\xff\x00\x00\x00"
+            + b"\x01\x00\x00\x01\x00\x00\x00\x00"
+            + b"\x04\x00\x00\x02\x01\x23\x45\x67\x89\xab\xcd\xef"
+        )
+        self.assertEqual(
+            RtcpPacket.parse(data),
+            [RtcpXrPacket(ssrc=1234, ntp_timestamp=0x0123456789ABCDEF)],
+        )
+
+    def test_xr_invalid(self) -> None:
+        for data, message in [
+            (b"", "RTCP extended report length is invalid"),
+            # The block header is truncated.
+            (bytes(4) + b"\x04\x00", "RTCP extended report block is truncated"),
+            # The block is shorter than its length.
+            (bytes(4) + b"\x04\x00\x00\x02", "RTCP extended report block is truncated"),
+            (bytes(4) + b"\x04\x00\x00\x00", "RTCP RRTR block length is invalid"),
+            (
+                bytes(4) + b"\x05\x00\x00\x01" + bytes(4),
+                "RTCP DLRR block length is invalid",
+            ),
+        ]:
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError) as cm:
+                    RtcpXrPacket.parse(data)
+                self.assertEqual(str(cm.exception), message)
 
     def test_compound(self) -> None:
         data = load("rtcp_sr.bin") + load("rtcp_sdes.bin")

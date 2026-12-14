@@ -1107,6 +1107,49 @@ a=setup:actpass
             ),
         )
 
+    def test_audio_rtcp_xr(self) -> None:
+        sdp = lf2crlf(
+            """v=0
+o=- 863426017819471768 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+m=audio 9 UDP/TLS/RTP/SAVPF 0
+c=IN IP4 0.0.0.0
+a=sendrecv
+a=rtcp-xr:rcvr-rtt=all:10000 stat-summary=loss,jitt
+a=rtpmap:0 PCMU/8000
+"""
+        )
+        d = SessionDescription.parse(sdp)
+        self.assertEqual(
+            d.media[0].rtcp_xr, ["rcvr-rtt=all:10000", "stat-summary=loss,jitt"]
+        )
+        self.assertEqual(str(d), sdp)
+
+    def test_audio_rtcp_xr_session_level(self) -> None:
+        # A media-level attribute replaces the session-level one, even if it has no
+        # parameters (RFC 3611 section 5.1).
+        d = SessionDescription.parse(
+            lf2crlf(
+                """v=0
+o=- 863426017819471768 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=rtcp-xr:rcvr-rtt=all
+m=audio 9 UDP/TLS/RTP/SAVPF 0
+c=IN IP4 0.0.0.0
+a=rtpmap:0 PCMU/8000
+m=audio 9 UDP/TLS/RTP/SAVPF 0
+c=IN IP4 0.0.0.0
+a=rtcp-xr:
+a=rtpmap:0 PCMU/8000
+"""
+            )
+        )
+        self.assertEqual([m.rtcp_xr for m in d.media], [["rcvr-rtt=all"], []])
+        self.assertEqual(str(d).count("a=rtcp-xr:rcvr-rtt=all\r\n"), 1)
+        self.assertEqual(str(d).count("a=rtcp-xr:\r\n"), 1)
+
     def test_audio_rtcp_without_port(self) -> None:
         d = SessionDescription.parse(
             lf2crlf(

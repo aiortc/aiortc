@@ -29,6 +29,7 @@ from .rtp import (
     RtcpRrPacket,
     RtcpRtpfbPacket,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     is_rtcp,
 )
@@ -342,6 +343,8 @@ class RtpRouter:
         elif isinstance(packet, RtcpByePacket):
             for source in packet.sources:
                 add_recipient(self.__get_ssrc_receiver(source))
+        elif isinstance(packet, RtcpXrPacket) and packet.dlrr:
+            add_recipient(self.__get_ssrc_receiver(packet.ssrc))
 
         # route to RTP sender
         if isinstance(packet, (RtcpRrPacket, RtcpSrPacket)):
@@ -357,6 +360,9 @@ class RtpRouter:
                         add_recipient(self.senders.get(ssrc))
                 except ValueError:
                     pass
+        elif isinstance(packet, RtcpXrPacket) and packet.ntp_timestamp is not None:
+            # The packet does not name the streams its originator receives.
+            recipients.update(self.senders.values())
 
         return recipients
 

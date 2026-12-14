@@ -4,7 +4,7 @@ import re
 from collections.abc import Callable
 from typing import Any, Optional, Union
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import aioice.stun
 from aiortc import (
@@ -45,12 +45,13 @@ from aiortc.sdp import ExtmapDescription, SessionDescription
 from aiortc.stats import (
     RTCInboundRtpStreamStats,
     RTCOutboundRtpStreamStats,
+    RTCRemoteOutboundRtpStreamStats,
     RTCStatsReport,
 )
 from av import AudioFrame
 
 from .test_contrib_media import MediaTestCase
-from .utils import asynctest, lf2crlf
+from .utils import asynctest, lf2crlf, stats_of_type
 
 LONG_DATA = b"\xff" * 2000
 ICE_STATS_TYPES = ["candidate-pair", "local-candidate", "remote-candidate"]
@@ -2841,6 +2842,41 @@ a=rtpmap:8 PCMA/8000
         await pc1.close()
         await pc2.close()
 
+    @patch("aiortc.rtcrtpreceiver.random")
+    @patch("aiortc.rtcrtpsender.random")
+    @asynctest
+    async def test_connect_audio_and_video_round_trip_time(
+        self, mock_sender_random: MagicMock, mock_receiver_random: MagicMock
+    ) -> None:
+        # Send RTCP every 0.5 seconds.
+        mock_receiver_random.random.return_value = 0
+        mock_sender_random.random.return_value = 0
+
+        pc1 = RTCPeerConnection()
+        pc1.addTrack(AudioStreamTrack())
+        pc1.addTrack(VideoStreamTrack())
+        pc2 = RTCPeerConnection()
+
+        await negotiate(pc1, pc2)
+        await self.assertIceCompleted(pc1, pc2)
+
+        # Check the receiving end measures the round-trip time, without sending media.
+        async def wait_for_round_trip_time(receiver: RTCRtpReceiver) -> float:
+            while True:
+                for stats in stats_of_type(
+                    await receiver.getStats(), RTCRemoteOutboundRtpStreamStats
+                ):
+                    if stats.roundTripTime is not None:
+                        return stats.roundTripTime
+                await asyncio.sleep(0.05)
+
+        for receiver in pc2.getReceivers():
+            rtt = await asyncio.wait_for(wait_for_round_trip_time(receiver), 10)
+            self.assertTrue(0 <= rtt < 0.5, rtt)
+
+        await pc1.close()
+        await pc2.close()
+
     @asynctest
     async def test_connect_audio_and_video_video_rejected_minimal(self) -> None:
         pc1 = RTCPeerConnection()
@@ -2877,6 +2913,7 @@ a=rtpmap:8 PCMA/8000
         await pc1.setRemoteDescription(pc2.localDescription)
         self.assertEqual(media_ports(pc2.localDescription)[1], 0)
         self.assertNotIn("a=extmap", pc2.localDescription.sdp.split("m=video")[1])
+        self.assertNotIn("a=rtcp-xr", pc1.localDescription.sdp.split("m=video")[1])
         self.assertEqual(
             bundle_groups(pc2.localDescription), [[parsed.media[0].rtp.muxId]]
         )
@@ -6169,6 +6206,46 @@ a=rtpmap:8 PCMA/8000
         # close
         await pc1.close()
         await pc2.close()
+
+    @asynctest
+    async def test_setRemoteDescription_rtcp_xr(self) -> None:
+        for offered, answered, requests in [
+            (["rcvr-rtt=all"], ["rcvr-rtt=all"], True),
+            (["stat-summary=loss", "rcvr-rtt=sender:100"], ["rcvr-rtt=all"], True),
+            # Without the attribute, requests are sent but we do not answer any.
+            (None, None, True),
+            # With the attribute, only the blocks it lists should be sent
+            # (RFC 3611 section 5.1).
+            ([], None, False),
+            (["stat-summary=loss"], None, False),
+        ]:
+            with self.subTest(offered=offered):
+                pc1 = RTCPeerConnection()
+                pc1.addTrack(AudioStreamTrack())
+                pc2 = RTCPeerConnection()
+                pc2.addTrack(AudioStreamTrack())
+
+                await pc1.setLocalDescription(await pc1.createOffer())
+                parsed = SessionDescription.parse(pc1.localDescription.sdp)
+                self.assertEqual(parsed.media[0].rtcp_xr, ["rcvr-rtt=all"])
+                parsed.media[0].rtcp_xr = offered
+                await pc2.setRemoteDescription(
+                    RTCSessionDescription(sdp=str(parsed), type="offer")
+                )
+                await pc2.setLocalDescription(await pc2.createAnswer())
+                answer = SessionDescription.parse(pc2.localDescription.sdp)
+                self.assertEqual(answer.media[0].rtcp_xr, answered)
+                await pc1.setRemoteDescription(pc2.localDescription)
+                await self.assertIceCompleted(pc1, pc2)
+                await self.sleepWhile(lambda: pc2.connectionState != "connected")
+
+                [transceiver] = pc2.getTransceivers()
+                self.assertEqual(transceiver.receiver._rcvr_rtt, requests)
+                self.assertEqual(transceiver.sender._rcvr_rtt, answered is not None)
+
+                # Close the connections.
+                await pc1.close()
+                await pc2.close()
 
     @asynctest
     async def test_setRemoteDescription_without_rtcp_mux(self) -> None:

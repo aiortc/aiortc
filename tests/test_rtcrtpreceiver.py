@@ -32,11 +32,13 @@ from aiortc.rtp import (
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
     RtcpByePacket,
+    RtcpDlrrInfo,
     RtcpPacket,
     RtcpRrPacket,
     RtcpSdesPacket,
     RtcpSenderInfo,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     wrap_rtx,
 )
@@ -1321,6 +1323,125 @@ class RTCRtpReceiverTest(CodecTestCase):
             # Check an empty RR is sent once no source is heard.
             await asyncio.wait_for(wait_for_reports(4), timeout=2)
             self.assertEqual(reported_ssrcs(sent[3]), [])
+
+    @patch("aiortc.rtcrtpreceiver.clock.current_ntp_time")
+    @patch("aiortc.rtcrtpreceiver.random")
+    @patch("aiortc.rtcrtpreceiver.time")
+    @asynctest
+    async def test_rtcp_round_trip_time(
+        self,
+        mock_time: MagicMock,
+        mock_random: MagicMock,
+        mock_current_ntp_time: MagicMock,
+    ) -> None:
+        # Send RTCP every 0.5 seconds, with local and NTP times chosen by the test.
+        mock_random.random.return_value = 0
+        resume = asyncio.Event()
+        sent: list[list[AnyRtcpPacket]] = []
+
+        async def mock_send_rtcp(packets: list[AnyRtcpPacket]) -> None:
+            sent.append(packets)
+            # Hold the RTCP loop until the test resumes it.
+            await resume.wait()
+            resume.clear()
+
+        async def next_report(at: float, lrr: int) -> list[AnyRtcpPacket]:
+            # The middle 32 bits of the NTP timestamp identify the request.
+            count = len(sent)
+            mock_time.monotonic.return_value = at
+            mock_current_ntp_time.return_value = lrr << 16
+            resume.set()
+            while len(sent) == count:
+                await asyncio.sleep(0.05)
+            return sent[-1]
+
+        async def receive_rtp(sequence_number: int) -> None:
+            await receiver._handle_rtp_packet(
+                RtpPacket(payload_type=0, sequence_number=sequence_number, ssrc=5678),
+                arrival_time_ms=0,
+            )
+
+        async def receive_answer(
+            at: float, dlrr: list[RtcpDlrrInfo]
+        ) -> RTCRemoteOutboundRtpStreamStats:
+            # Receive an SR with a DLRR block at the given time.
+            mock_time.monotonic.return_value = at
+            sender_info = RtcpSenderInfo(
+                ntp_timestamp=0, rtp_timestamp=0, packet_count=0, octet_count=0
+            )
+            for packet in (
+                RtcpSrPacket(ssrc=5678, sender_info=sender_info),
+                RtcpXrPacket(ssrc=5678, dlrr=dlrr),
+            ):
+                await receiver._handle_rtcp_packet(packet)
+            [remote_outbound] = stats_of_type(
+                await receiver.getStats(), RTCRemoteOutboundRtpStreamStats
+            )
+            return remote_outbound
+
+        async with create_receiver("audio") as receiver:
+            receiver._rcvr_rtt = True
+            receiver._send_rtcp = mock_send_rtcp  # type: ignore
+            receiver._set_rtcp_ssrc(1234)
+            receiver._track = RemoteStreamTrack(kind="audio")
+            mock_time.monotonic.return_value = 0.0
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[PCMU_CODEC]))
+
+            # Check the round-trip time is not requested before media arrives.
+            [report] = await next_report(0.5, lrr=1)
+            self.assertIsInstance(report, RtcpRrPacket)
+
+            # Check an answer is ignored before there are any statistics to update.
+            await receiver._handle_rtcp_packet(
+                RtcpXrPacket(ssrc=5678, dlrr=[RtcpDlrrInfo(ssrc=1234, lrr=1, dlrr=1)])
+            )
+
+            # Check the round-trip time is requested once media arrives.
+            for at, lrr in [(1.0, 2), (2.0, 3)]:
+                await receive_rtp(lrr)
+                report, xr = await next_report(at, lrr=lrr)
+                self.assertIsInstance(report, RtcpRrPacket)
+                self.assertEqual(xr, RtcpXrPacket(ssrc=1234, ntp_timestamp=lrr << 16))
+
+            # Check the answers to both requests are used, after a 0.5 second delay.
+            for at, dlrr, rtt, total, measurements in [
+                (2.0, [RtcpDlrrInfo(ssrc=1234, lrr=2, dlrr=32768)], 0.5, 0.5, 1),
+                (2.75, [RtcpDlrrInfo(ssrc=1234, lrr=3, dlrr=32768)], 0.25, 0.75, 2),
+                # A repeated answer is only counted once.
+                (2.75, [RtcpDlrrInfo(ssrc=1234, lrr=3, dlrr=32768)] * 2, 0.25, 1.0, 3),
+                # There is no answer.
+                (2.75, [], None, 1.0, 3),
+                # There is no delay, so this is not a measurement.
+                (2.75, [RtcpDlrrInfo(ssrc=1234, lrr=3, dlrr=0)], None, 1.0, 3),
+                # The delay exceeds the time since the request.
+                (2.75, [RtcpDlrrInfo(ssrc=1234, lrr=3, dlrr=65536)], None, 1.0, 3),
+                # This answers another receiver.
+                (2.75, [RtcpDlrrInfo(ssrc=2345, lrr=3, dlrr=32768)], None, 1.0, 3),
+                # This does not answer any request.
+                (2.75, [RtcpDlrrInfo(ssrc=1234, lrr=4, dlrr=32768)], None, 1.0, 3),
+            ]:
+                with self.subTest(at=at, dlrr=dlrr):
+                    stats = await receive_answer(at, dlrr)
+                    self.assertEqual(stats.roundTripTime, rtt)
+                    self.assertEqual(stats.totalRoundTripTime, total)
+                    self.assertEqual(stats.roundTripTimeMeasurements, measurements)
+
+            # Check an answer to an old request is ignored.
+            await receive_rtp(4)
+            await next_report(11.5, lrr=5)
+            for lrr, rtt in [(2, None), (3, 9.0)]:
+                with self.subTest(lrr=lrr):
+                    stats = await receive_answer(
+                        11.5, [RtcpDlrrInfo(ssrc=1234, lrr=lrr, dlrr=32768)]
+                    )
+                    self.assertEqual(stats.roundTripTime, rtt)
+
+            # Check there are no more requests once they are disabled.
+            receiver._rcvr_rtt = False
+            await receive_rtp(5)
+            [report] = await next_report(12.0, lrr=6)
+            self.assertIsInstance(report, RtcpRrPacket)
+            resume.set()
 
     @asynctest
     async def test_send_rtcp_nack(self) -> None:

@@ -28,12 +28,14 @@ from aiortc.rtp import (
     RTCP_RTPFB_NACK,
     AnyRtcpPacket,
     RtcpByePacket,
+    RtcpDlrrInfo,
     RtcpPsfbPacket,
     RtcpReceiverInfo,
     RtcpRrPacket,
     RtcpRtpfbPacket,
     RtcpSenderInfo,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     pack_remb_fci,
 )
@@ -761,6 +763,18 @@ class RtpRouterTest(TestCase):
         # RTPFB
         packet = RtcpRtpfbPacket(fmt=RTCP_RTPFB_NACK, ssrc=1234, media_ssrc=3456)
         self.assertEqual(router.route_rtcp(packet), set([sender]))
+
+        # XR - RRTR
+        packet = RtcpXrPacket(ssrc=4567, ntp_timestamp=0)
+        self.assertEqual(router.route_rtcp(packet), set([sender]))
+
+        # XR - DLRR
+        packet = RtcpXrPacket(ssrc=1234, dlrr=[RtcpDlrrInfo(ssrc=3456, lrr=1, dlrr=1)])
+        self.assertEqual(router.route_rtcp(packet), set([receiver]))
+
+        # XR - other blocks
+        packet = RtcpXrPacket(ssrc=1234)
+        self.assertEqual(router.route_rtcp(packet), set())
 
     def test_route_rtp(self) -> None:
         receiver1 = DummyRtpReceiver()
