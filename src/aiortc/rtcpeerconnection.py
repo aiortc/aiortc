@@ -270,6 +270,7 @@ def create_media_description_for_transceiver(
     media.rtcp_host = DISCARD_HOST
     media.rtcp_port = DISCARD_PORT
     media.rtcp_mux = True
+    media.rtcp_xr = ["rcvr-rtt=all"]
     media.ssrc = [sdp.SsrcDescription(ssrc=transceiver.sender._ssrc, cname=cname)]
 
     # if RTX is enabled, add corresponding SSRC
@@ -320,6 +321,14 @@ def get_bundle_tag(description: Optional[sdp.SessionDescription]) -> Optional[st
     return mids[0] if mids else None
 
 
+def is_rcvr_rtt_supported(media: sdp.MediaDescription) -> bool:
+    """
+    Return whether the endpoint described by an "m=" section answers Receiver
+    Reference Time Report Blocks (RFC 3611 section 5.2).
+    """
+    return any(x.startswith("rcvr-rtt=") for x in media.rtcp_xr or [])
+
+
 def is_rejected(media: sdp.MediaDescription) -> bool:
     """
     Return whether an "m=" section is rejected, which its zero port indicates
@@ -358,6 +367,7 @@ def reject_stopped_media(
         media.host = DISCARD_HOST
         media.extmap = []
         media.msid = None
+        media.rtcp_xr = None
         media.ssrc = []
         media.ssrc_group = []
         media.ice_candidates = []
@@ -703,6 +713,8 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                     ),
                     mid=transceiver.mid,
                 )
+                if not is_rcvr_rtt_supported(remote_m):
+                    media.rtcp_xr = None
                 if transceiver.stopped:
                     stopped.append((media, remote_m))
                 dtlsTransport = transceiver.receiver.transport
@@ -1256,8 +1268,22 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                         transceiver.currentDirection in ["sendonly", "sendrecv"]
                         and self.signalingState == "stable"
                     ):
+                        transceiver.sender._rcvr_rtt = is_rcvr_rtt_supported(
+                            self.__localDescription().media[
+                                transceiver._get_mline_index()
+                            ]
+                        )
                         await transceiver.sender.send(self.__localRtp(transceiver))
                     if transceiver.currentDirection in ["recvonly", "sendrecv"]:
+                        # Without any "a=rtcp-xr", requests are still sent as the remote
+                        # end ignores them if unsupported (RFC 8834 section 8).
+                        remote_media = self.__remoteDescription().media[
+                            transceiver._get_mline_index()
+                        ]
+                        transceiver.receiver._rcvr_rtt = (
+                            remote_media.rtcp_xr is None
+                            or is_rcvr_rtt_supported(remote_media)
+                        )
                         await transceiver.receiver.receive(
                             self.__remoteRtp(transceiver)
                         )

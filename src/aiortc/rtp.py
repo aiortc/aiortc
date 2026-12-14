@@ -29,6 +29,7 @@ RTCP_SDES = 202
 RTCP_BYE = 203
 RTCP_RTPFB = 205
 RTCP_PSFB = 206
+RTCP_XR = 207
 
 RTCP_SDES_CNAME = 1
 
@@ -39,6 +40,9 @@ RTCP_PSFB_SLI = 2
 RTCP_PSFB_RPSI = 3
 RTCP_PSFB_FIR = 4
 RTCP_PSFB_APP = 15
+
+RTCP_XR_RRTR = 4
+RTCP_XR_DLRR = 5
 
 
 @dataclass
@@ -342,6 +346,25 @@ def compute_audio_level_dbov(frame: AudioFrame) -> int:
 
 
 @dataclass
+class RtcpDlrrInfo:
+    """
+    Sub-block of a DLRR Report Block (RFC 3611 section 4.5).
+    """
+
+    ssrc: int
+    lrr: int
+    dlrr: int
+
+    def __bytes__(self) -> bytes:
+        return pack("!LLL", self.ssrc, self.lrr, self.dlrr)
+
+    @classmethod
+    def parse(cls, data: bytes) -> "RtcpDlrrInfo":
+        ssrc, lrr, dlrr = unpack("!LLL", data)
+        return cls(ssrc=ssrc, lrr=lrr, dlrr=dlrr)
+
+
+@dataclass
 class RtcpReceiverInfo:
     ssrc: int
     fraction_lost: int
@@ -608,6 +631,63 @@ class RtcpSrPacket:
         return RtcpSrPacket(ssrc=ssrc, sender_info=sender_info, reports=reports)
 
 
+@dataclass
+class RtcpXrPacket:
+    """
+    Extended Report (RFC 3611), of which only the blocks which measure the
+    round-trip time of receivers are supported.
+    """
+
+    ssrc: int
+
+    # Receiver Reference Time Report Block
+    ntp_timestamp: Optional[int] = None
+
+    # DLRR Report Block
+    dlrr: list[RtcpDlrrInfo] = field(default_factory=list)
+
+    def __bytes__(self) -> bytes:
+        payload = pack("!L", self.ssrc)
+        if self.ntp_timestamp is not None:
+            payload += pack("!BBHQ", RTCP_XR_RRTR, 0, 2, self.ntp_timestamp)
+        if self.dlrr:
+            payload += pack("!BBH", RTCP_XR_DLRR, 0, 3 * len(self.dlrr))
+            for info in self.dlrr:
+                payload += bytes(info)
+        return pack_rtcp_packet(RTCP_XR, 0, payload)
+
+    @classmethod
+    def parse(cls, data: bytes) -> "RtcpXrPacket":
+        if len(data) < 4:
+            raise ValueError("RTCP extended report length is invalid")
+
+        packet = cls(ssrc=unpack("!L", data[0:4])[0])
+        pos = 4
+        while pos < len(data):
+            if len(data) < pos + 4:
+                raise ValueError("RTCP extended report block is truncated")
+            block_type, _, length = unpack("!BBH", data[pos : pos + 4])
+            pos += 4
+
+            end = pos + length * 4
+            if len(data) < end:
+                raise ValueError("RTCP extended report block is truncated")
+            block = data[pos:end]
+            pos = end
+
+            # Other blocks are skipped using their length (RFC 3611 section 3).
+            if block_type == RTCP_XR_RRTR:
+                if len(block) != 8:
+                    raise ValueError("RTCP RRTR block length is invalid")
+                packet.ntp_timestamp = unpack("!Q", block)[0]
+            elif block_type == RTCP_XR_DLRR:
+                if len(block) % 12:
+                    raise ValueError("RTCP DLRR block length is invalid")
+                for i in range(0, len(block), 12):
+                    packet.dlrr.append(RtcpDlrrInfo.parse(block[i : i + 12]))
+        return packet
+
+
 AnyRtcpPacket = Union[
     RtcpByePacket,
     RtcpPsfbPacket,
@@ -615,6 +695,7 @@ AnyRtcpPacket = Union[
     RtcpRtpfbPacket,
     RtcpSdesPacket,
     RtcpSrPacket,
+    RtcpXrPacket,
 ]
 
 
@@ -661,6 +742,8 @@ class RtcpPacket:
                 packets.append(RtcpRtpfbPacket.parse(payload, count))
             elif packet_type == RTCP_PSFB:
                 packets.append(RtcpPsfbPacket.parse(payload, count))
+            elif packet_type == RTCP_XR:
+                packets.append(RtcpXrPacket.parse(payload))
 
         return packets
 

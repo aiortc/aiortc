@@ -37,6 +37,7 @@ from .rtp import (
     RtcpRtpfbPacket,
     RtcpSdesPacket,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     clamp_packets_lost,
     pack_remb_fci,
@@ -68,6 +69,9 @@ PLI_INTERVAL = 0.2
 # Wait before repeating a PLI if the sender is silent, and how long to keep trying.
 PLI_RETRY_INTERVAL = 1.0
 PLI_RETRY_TIMEOUT = 5.0
+
+# How long an answer to a Receiver Reference Time Report Block is accepted.
+RRTR_TIMEOUT = 10.0
 
 
 def decoder_worker(
@@ -354,6 +358,8 @@ class RTCRtpReceiver:
             self.__jitter_buffer = JitterBuffer(capacity=512, is_video=True)
             self.__nack_generator = NackGenerator()
             self.__remote_bitrate_estimator = RemoteBitrateEstimator()
+        # Whether to send Receiver Reference Time Report Blocks to the remote end.
+        self._rcvr_rtt = False
         self._track: Optional[RemoteStreamTrack] = None
         self.__rtcp_exited = asyncio.Event()
         self.__rtcp_started = asyncio.Event()
@@ -374,6 +380,9 @@ class RTCRtpReceiver:
         self.__remote_streams: dict[int, StreamStatistics] = {}
         self.__rtcp_cname: Optional[str] = None
         self.__rtcp_ssrc: Optional[int] = None
+        # When the latest Receiver Reference Time Report Blocks were sent, by the
+        # middle 32 bits of their NTP timestamp.
+        self.__rrtr_times: dict[int, float] = {}
 
         # logging
         self.__log_debug: Callable[..., None] = lambda *args: None
@@ -587,12 +596,14 @@ class RTCRtpReceiver:
         self.__log_debug("< %s", packet)
 
         if isinstance(packet, RtcpSrPacket):
+            stats_id = self.__stats_object_id("remote-outbound-rtp", packet.ssrc)
+            previous = self.__stats.get(stats_id)
             self.__stats.add(
                 RTCRemoteOutboundRtpStreamStats(
                     # RTCStats
                     timestamp=clock.current_datetime(),
                     type="remote-outbound-rtp",
-                    id=self.__stats_object_id("remote-outbound-rtp", packet.ssrc),
+                    id=stats_id,
                     # RTCStreamStats
                     ssrc=packet.ssrc,
                     kind=self.__kind,
@@ -604,12 +615,33 @@ class RTCRtpReceiver:
                     remoteTimestamp=clock.datetime_from_ntp(
                         packet.sender_info.ntp_timestamp
                     ),
+                    totalRoundTripTime=previous.totalRoundTripTime if previous else 0.0,
+                    roundTripTimeMeasurements=previous.roundTripTimeMeasurements
+                    if previous
+                    else 0,
                 )
             )
             self.__lsr[packet.ssrc] = (
                 (packet.sender_info.ntp_timestamp) >> 16
             ) & 0xFFFFFFFF
             self.__lsr_time[packet.ssrc] = time.monotonic()
+        elif isinstance(packet, RtcpXrPacket):
+            remote = self.__stats.get(
+                self.__stats_object_id("remote-outbound-rtp", packet.ssrc)
+            )
+            for info in filter(lambda x: x.ssrc == self.__rtcp_ssrc, packet.dlrr):
+                # The local clock measures the round trip, as the wall clock can step.
+                # A zero delay is not a measurement (webrtc-stats, roundTripTime).
+                sent_at = self.__rrtr_times.get(info.lrr)
+                if remote is not None and sent_at is not None and info.dlrr:
+                    rtt = time.monotonic() - sent_at - (info.dlrr / 65536)
+
+                    # Ignore delays which are too long to be true, and only count one
+                    # measurement per RTCP SR.
+                    if rtt >= 0 and remote.roundTripTime is None:
+                        remote.roundTripTime = rtt
+                        remote.totalRoundTripTime += rtt
+                        remote.roundTripTimeMeasurements += 1
         elif isinstance(packet, RtcpByePacket):
             self.__stop_decoder()
 
@@ -816,6 +848,11 @@ class RTCRtpReceiver:
                             RtcpSdesPacket.cname(self.__rtcp_ssrc, self.__rtcp_cname)
                         )
 
+                    # Measure the round-trip time to the sender of the media being
+                    # received (RFC 3611 section 4.4).
+                    if self._rcvr_rtt and reports:
+                        packets.append(self.__create_rrtr_packet(self.__rtcp_ssrc))
+
                     await self._send_rtcp(packets)
 
         except asyncio.CancelledError:
@@ -864,6 +901,22 @@ class RTCRtpReceiver:
 
     def _set_rtcp_ssrc(self, ssrc: int) -> None:
         self.__rtcp_ssrc = ssrc
+
+    def __create_rrtr_packet(self, ssrc: int) -> RtcpXrPacket:
+        """
+        Create a packet asking for the round-trip time, and note when it is sent.
+        """
+        now = time.monotonic()
+        ntp_timestamp = clock.current_ntp_time()
+
+        # An answer may still arrive after the next block is sent.
+        self.__rrtr_times = {
+            lrr: sent_at
+            for lrr, sent_at in self.__rrtr_times.items()
+            if now - sent_at < RRTR_TIMEOUT
+        }
+        self.__rrtr_times[(ntp_timestamp >> 16) & 0xFFFFFFFF] = now
+        return RtcpXrPacket(ssrc=ssrc, ntp_timestamp=ntp_timestamp)
 
     def __stats_object_id(self, stats_type: str, ssrc: int) -> str:
         return f"{stats_type}_{self.__stats_id}_{ssrc}"

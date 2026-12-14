@@ -29,12 +29,14 @@ from .rtp import (
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
     RtcpByePacket,
+    RtcpDlrrInfo,
     RtcpPsfbPacket,
     RtcpRrPacket,
     RtcpRtpfbPacket,
     RtcpSdesPacket,
     RtcpSenderInfo,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     unpack_remb_fci,
     wrap_rtx,
@@ -145,6 +147,8 @@ class RTCRtpSender:
         # FIXME: how should this be initialised?
         self._stream_id = str(uuid.uuid4())
         self._enabled = True
+        # Whether we signalled that Receiver Reference Time Report Blocks are answered.
+        self._rcvr_rtt = False
         self.__encoder: Optional[Encoder] = None
         self.__force_keyframe = False
         self.__loop = asyncio.get_event_loop()
@@ -179,6 +183,10 @@ class RTCRtpSender:
         self.__octet_count = 0
         self.__packet_count = 0
         self.__rtt: Optional[float] = None
+        # The SSRC which last reported on our stream, and the Receiver Reference Time
+        # Report Block to answer: its SSRC, middle 32 bits of NTP timestamp, arrival.
+        self.__reporter_ssrc: Optional[int] = None
+        self.__rrtr: Optional[tuple[int, int, float]] = None
         # Retransmissions sent on the stream itself rather than on the RTX stream.
         self.__stream_retransmitted_bytes_sent = 0
         self.__stream_retransmitted_packets_sent = 0
@@ -350,6 +358,8 @@ class RTCRtpSender:
     async def _handle_rtcp_packet(self, packet: AnyRtcpPacket) -> None:
         if isinstance(packet, (RtcpRrPacket, RtcpSrPacket)):
             for report in filter(lambda x: x.ssrc == self._ssrc, packet.reports):
+                self.__reporter_ssrc = packet.ssrc
+
                 # estimate round-trip time
                 if self.__lsr == report.lsr and report.dlsr:
                     rtt = time.monotonic() - self.__lsr_time - (report.dlsr / 65536)
@@ -376,6 +386,19 @@ class RTCRtpSender:
                         roundTripTime=self.__rtt,
                         fractionLost=report.fraction_lost / 256,
                     )
+                )
+        elif isinstance(packet, RtcpXrPacket):
+            # Only answer the receiver of our stream, others are answered by the
+            # sender of the stream they receive.
+            if (
+                self._rcvr_rtt
+                and packet.ssrc == self.__reporter_ssrc
+                and packet.ntp_timestamp is not None
+            ):
+                self.__rrtr = (
+                    packet.ssrc,
+                    (packet.ntp_timestamp >> 16) & 0xFFFFFFFF,
+                    time.monotonic(),
                 )
         elif isinstance(packet, RtcpRtpfbPacket) and packet.fmt == RTCP_RTPFB_NACK:
             self.__nack_count += 1
@@ -653,6 +676,20 @@ class RTCRtpSender:
                     ]
                     self.__lsr = (ntp_timestamp >> 16) & 0xFFFFFFFF
                     self.__lsr_time = time.monotonic()
+
+                    # Answer the last Receiver Reference Time Report Block, unless the
+                    # delay does not fit in 32 bits (RFC 3611 section 4.5).
+                    if self.__rrtr is not None:
+                        ssrc, lrr, received_at = self.__rrtr
+                        self.__rrtr = None
+                        dlrr = int((time.monotonic() - received_at) * 65536)
+                        if dlrr <= 0xFFFFFFFF:
+                            packets.append(
+                                RtcpXrPacket(
+                                    ssrc=self._ssrc,
+                                    dlrr=[RtcpDlrrInfo(ssrc=ssrc, lrr=lrr, dlrr=dlrr)],
+                                )
+                            )
                 else:
                     packets = [RtcpRrPacket(ssrc=self._ssrc)]
                 report_packet_counts = [report_packet_counts[1], packet_count]
