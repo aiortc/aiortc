@@ -1075,6 +1075,23 @@ class RTCPeerConnectionTest(TestCase):
             exceptions, [('Exception in RTCDataChannel "close" event handler', error)]
         )
 
+    @asynctest
+    async def test_close_with_handler_creating_data_channel(self) -> None:
+        pc = RTCPeerConnection()
+        channel = pc.createDataChannel("chat")
+        exceptions = track_exceptions()
+
+        @channel.on("close")
+        def on_close() -> None:
+            pc.createDataChannel("chat")
+
+        # The new data channel is refused, this does not prevent closing.
+        await pc.close()
+        self.assertClosed(pc)
+        self.assertEqual(channel.readyState, "closed")
+        self.assertEqual(len(exceptions), 1)
+        self.assertIsInstance(exceptions[0][1], InvalidStateError)
+
     async def _test_connect_audio_bidirectional(
         self, pc1: RTCPeerConnection, pc2: RTCPeerConnection
     ) -> None:
@@ -4918,6 +4935,15 @@ a=rtpmap:8 PCMA/8000
         await pc2.close()
         self.assertClosed(pc1)
         self.assertClosed(pc2)
+
+    @asynctest
+    async def test_create_datachannel_closed(self) -> None:
+        pc = RTCPeerConnection()
+        await pc.close()
+        with self.assertRaises(InvalidStateError) as cm:
+            pc.createDataChannel("chat")
+        self.assertEqual(str(cm.exception), "RTCPeerConnection is closed")
+        self.assertIsNone(pc.sctp)
 
     @asynctest
     async def test_create_datachannel_with_long_label_or_protocol(self) -> None:
