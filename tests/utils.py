@@ -6,7 +6,7 @@ import os
 import sys
 import unittest
 from collections.abc import AsyncGenerator, Callable, Coroutine
-from typing import Optional, TypeVar, cast
+from typing import Any, Optional, TypeVar, cast
 
 if sys.version_info >= (3, 10):
     from typing import ParamSpec
@@ -97,7 +97,25 @@ def asynctest(
 ) -> Callable[P, None]:
     @functools.wraps(coro)
     def wrap(*args: P.args, **kwargs: P.kwargs) -> None:
-        asyncio.run(coro(*args, **kwargs))
+        async def run() -> None:
+            # Errors in event handlers are reported to the event loop, make sure
+            # that failed assertions still fail the test.
+            failures: list[AssertionError] = []
+
+            def handle_exception(
+                loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+            ) -> None:
+                loop.default_exception_handler(context)
+                exception = context.get("exception")
+                if isinstance(exception, AssertionError):
+                    failures.append(exception)
+
+            asyncio.get_running_loop().set_exception_handler(handle_exception)
+            await coro(*args, **kwargs)
+            if failures:
+                raise failures[0]
+
+        asyncio.run(run())
 
     return wrap
 
@@ -154,6 +172,21 @@ def stats_of_type(report: RTCStatsReport, cls: type[T]) -> list[T]:
     Return the statistics of a report which are of the given class.
     """
     return [stats for stats in report.values() if type(stats) is cls]
+
+
+def track_exceptions() -> list[tuple[str, BaseException]]:
+    """
+    Collect the messages and exceptions reported to the running event loop.
+    """
+    exceptions = []
+
+    def handle_exception(
+        loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+    ) -> None:
+        exceptions.append((context["message"], context["exception"]))
+
+    asyncio.get_running_loop().set_exception_handler(handle_exception)
+    return exceptions
 
 
 if os.environ.get("AIORTC_DEBUG"):

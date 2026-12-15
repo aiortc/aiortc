@@ -51,7 +51,7 @@ from aiortc.stats import (
 from av import AudioFrame
 
 from .test_contrib_media import MediaTestCase
-from .utils import asynctest, lf2crlf, stats_of_type
+from .utils import asynctest, lf2crlf, stats_of_type, track_exceptions
 
 LONG_DATA = b"\xff" * 2000
 ICE_STATS_TYPES = ["candidate-pair", "local-candidate", "remote-candidate"]
@@ -1046,6 +1046,25 @@ class RTCPeerConnectionTest(TestCase):
             gc.collect()
 
         await pc1.close()
+
+    @asynctest
+    async def test_close_with_handler_error(self) -> None:
+        pc = RTCPeerConnection()
+        channel = pc.createDataChannel("chat", negotiated=True, id=100)
+        error = Exception("some error")
+        exceptions = track_exceptions()
+
+        @channel.on("close")
+        def on_close() -> None:
+            raise error
+
+        await pc.close()
+        self.assertClosed(pc)
+        self.assertEqual(channel.readyState, "closed")
+        self.assertEqual(channel.listeners("close"), [])
+        self.assertEqual(
+            exceptions, [('Exception in RTCDataChannel "close" event handler', error)]
+        )
 
     async def _test_connect_audio_bidirectional(
         self, pc1: RTCPeerConnection, pc2: RTCPeerConnection

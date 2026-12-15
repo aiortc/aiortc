@@ -4,10 +4,9 @@ import logging
 import uuid
 from typing import Optional, Union
 
-from pyee.asyncio import AsyncIOEventEmitter
-
 from . import clock, rtp, sdp
 from .codecs import CODECS, HEADER_EXTENSIONS, is_rtx
+from .eventemitter import EventEmitter
 from .events import RTCTrackEvent
 from .exceptions import (
     InternalError,
@@ -412,7 +411,7 @@ def wrap_session_description(
     return None
 
 
-class RTCPeerConnection(AsyncIOEventEmitter):
+class RTCPeerConnection(EventEmitter):
     """
     The :class:`RTCPeerConnection` interface represents a WebRTC connection
     between the local computer and a remote peer.

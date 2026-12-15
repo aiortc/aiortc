@@ -8,7 +8,8 @@ from typing import Protocol, Union
 from av import AudioFrame, VideoFrame
 from av.frame import Frame
 from av.packet import Packet
-from pyee.asyncio import AsyncIOEventEmitter
+
+from .eventemitter import EventEmitter
 
 AUDIO_PTIME = 0.020  # 20ms audio packetization
 VIDEO_CLOCK_RATE = 90000
@@ -46,7 +47,7 @@ class MediaStreamError(Exception):
     pass
 
 
-class MediaStreamTrack(AsyncIOEventEmitter, metaclass=ABCMeta):
+class MediaStreamTrack(EventEmitter, metaclass=ABCMeta):
     """
     A single media track within a stream.
     """
