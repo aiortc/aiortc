@@ -6081,6 +6081,36 @@ a=rtpmap:8 PCMA/8000
         await pc2.close()
 
     @asynctest
+    async def test_setRemoteDescription_long_mid(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        pc1.addTrack(AudioStreamTrack())
+        offer = await pc1.createOffer()
+
+        def mangle(mid: str) -> RTCSessionDescription:
+            return RTCSessionDescription(
+                sdp=offer.sdp.replace("a=mid:0", f"a=mid:{mid}").replace(
+                    "a=group:BUNDLE 0", f"a=group:BUNDLE {mid}"
+                ),
+                type=offer.type,
+            )
+
+        # The limit applies to the UTF-8 encoded MID.
+        for mid in ["x" * 256, "\u00e9" * 128]:
+            with self.subTest(mid=mid):
+                with self.assertRaises(ValueError) as cm:
+                    await pc2.setRemoteDescription(mangle(mid))
+                self.assertEqual(str(cm.exception), "MID in description is too long")
+
+        # The longest MID is accepted.
+        await pc2.setRemoteDescription(mangle("x" * 255))
+        self.assertEqual(pc2.getTransceivers()[0].mid, "x" * 255)
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
     async def test_setRemoteDescription_reoffer_media_mismatch(self) -> None:
         pc1 = RTCPeerConnection()
         pc2 = RTCPeerConnection()
