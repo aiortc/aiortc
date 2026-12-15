@@ -1551,6 +1551,38 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(len(server_channels), 0)
 
     @asynctest
+    async def test_connect_then_client_closes_negotiated_data_channel_in_open_handler(
+        self,
+    ) -> None:
+        async with client_and_server() as (client, server):
+            events = []
+
+            # Create two data channels, opening the first one closes the second one.
+            channel1 = RTCDataChannel(
+                client, RTCDataChannelParameters(label="one", negotiated=True, id=100)
+            )
+            channel2 = RTCDataChannel(
+                client, RTCDataChannelParameters(label="two", negotiated=True, id=102)
+            )
+            RTCDataChannel(
+                server, RTCDataChannelParameters(label="two", negotiated=True, id=102)
+            )
+            channel1.on("open", channel2.close)
+            channel2.on("close", lambda: events.append("close"))
+            channel2.on("open", lambda: events.append("open"))
+
+            # Connect.
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+            await wait_for_outcome(client, server)
+
+            # The second data channel is closed without having been opened.
+            await asyncio.sleep(0.1)
+            self.assertEqual(channel1.readyState, "open")
+            self.assertEqual(channel2.readyState, "closed")
+            self.assertEqual(events, ["close"])
+
+    @asynctest
     async def test_connect_then_client_creates_data_channel_and_closes_it(
         self,
     ) -> None:
