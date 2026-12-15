@@ -1000,6 +1000,14 @@ class RTCSctpTransport(EventEmitter):
         if self._sack_needed:
             await self._send_sack()
 
+    def _handle_disconnect(self) -> None:
+        """
+        Handle the closure of the DTLS transport.
+        """
+        # An SCTP association requires an established DTLS connection
+        # (W3C WebRTC section 6.1.2).
+        self._set_state(self.State.CLOSED)
+
     def _maybe_abandon(self, chunk: DataChunk) -> bool:
         """
         Determine if a chunk needs to be marked as abandoned.
@@ -1731,9 +1739,16 @@ class RTCSctpTransport(EventEmitter):
             self.__state = "closed"
             self.__transport._unregister_data_receiver(self)
 
-            # close data channels
+            # Close data channels (W3C WebRTC section 6.2.5). Those which have no
+            # stream identifier yet are only found in the queue.
+            queued = [channel for channel, _, _ in self._data_channel_queue]
+            self._data_channel_queue.clear()
             for stream_id in list(self._data_channels.keys()):
-                self._data_channel_closed(stream_id)
+                # A "close" handler may already have closed this data channel.
+                if stream_id in self._data_channels:
+                    self._data_channel_closed(stream_id)
+            for channel in queued:
+                channel._setReadyState("closed")
 
             # no more events will be emitted, so remove all event listeners
             # to facilitate garbage collection.

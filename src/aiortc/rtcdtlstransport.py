@@ -279,6 +279,7 @@ class RTCDtlsParameters:
 
 class DataReceiver(Protocol):
     async def _handle_data(self, data: bytes) -> None: ...
+    def _handle_disconnect(self) -> None: ...
 
 
 class RtpReceiver(Protocol):
@@ -658,6 +659,8 @@ class RTCDtlsTransport(EventEmitter):
             raise exc
         finally:
             self._set_state(State.CLOSED)
+            if self._data_receiver:
+                self._data_receiver._handle_disconnect()
 
     def _get_stats(self) -> RTCStatsReport:
         ice_report, selectedCandidatePairId = self.transport._get_stats(self._stats_id)

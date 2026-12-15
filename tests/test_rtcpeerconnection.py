@@ -1048,6 +1048,15 @@ class RTCPeerConnectionTest(TestCase):
         await pc1.close()
 
     @asynctest
+    async def test_close_with_data_channel(self) -> None:
+        pc = RTCPeerConnection()
+        channel = pc.createDataChannel("chat")
+        self.assertEqual(channel.readyState, "connecting")
+
+        await pc.close()
+        self.assertEqual(channel.readyState, "closed")
+
+    @asynctest
     async def test_close_with_handler_error(self) -> None:
         pc = RTCPeerConnection()
         channel = pc.createDataChannel("chat", negotiated=True, id=100)
