@@ -14,8 +14,8 @@ from struct import pack, unpack_from
 from typing import Deque, Optional, Union, cast
 
 from google_crc32c import value as crc32c
-from pyee.asyncio import AsyncIOEventEmitter
 
+from .eventemitter import EventEmitter
 from .exceptions import InvalidStateError
 from .rtcdatachannel import RTCDataChannel, RTCDataChannelParameters
 from .rtcdtlstransport import RTCDtlsTransport
@@ -675,7 +675,7 @@ class RTCSctpCapabilities:
     """
 
 
-class RTCSctpTransport(AsyncIOEventEmitter):
+class RTCSctpTransport(EventEmitter):
     """
     The :class:`RTCSctpTransport` interface includes information relating to
     Stream Control Transmission Protocol (SCTP) transport.

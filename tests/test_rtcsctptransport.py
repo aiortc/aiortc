@@ -62,6 +62,7 @@ from .utils import (
     dummy_dtls_transport_pair,
     load,
     set_loss_pattern,
+    track_exceptions,
 )
 
 T = TypeVar("T")
@@ -1096,6 +1097,38 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(new_received, [])
             self.assertEqual(len(server_channels), 2)
             self.assertEqual(server_channels[1].readyState, "open")
+
+    @asynctest
+    async def test_connect_then_receive_message_with_handler_error(self) -> None:
+        async with client_and_server() as (client, server):
+            server_channels = track_channels(server)
+            error = Exception("some error")
+            exceptions = track_exceptions()
+
+            # Connect.
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+            await wait_for_outcome(client, server)
+
+            # Open a data channel.
+            channel = RTCDataChannel(client, RTCDataChannelParameters(label="chat"))
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(server_channels), 1)
+
+            @server_channels[0].on("message")
+            def on_message(message: str) -> None:
+                raise error
+
+            # The error is reported for each message, the connection stays up.
+            channel.send("one")
+            channel.send("two")
+            await asyncio.sleep(0.1)
+            self.assertEqual(
+                exceptions,
+                [('Exception in RTCDataChannel "message" event handler', error)] * 2,
+            )
+            self.assertEqual(server.state, "connected")
+            self.assertEqual(server.transport.state, "connected")
 
     @asynctest
     async def test_connect_then_send_message_and_close(self) -> None:

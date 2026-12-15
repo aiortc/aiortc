@@ -2,8 +2,7 @@ import logging
 from dataclasses import dataclass
 from typing import Optional, Union
 
-from pyee.asyncio import AsyncIOEventEmitter
-
+from .eventemitter import EventEmitter
 from .exceptions import InvalidStateError
 
 logger = logging.getLogger(__name__)
@@ -44,7 +43,7 @@ class RTCDataChannelParameters:
     """
 
 
-class RTCDataChannel(AsyncIOEventEmitter):
+class RTCDataChannel(EventEmitter):
     """
     The :class:`RTCDataChannel` interface represents a network channel which
     can be used for bidirectional peer-to-peer transfers of arbitrary data.

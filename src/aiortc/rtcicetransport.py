@@ -11,9 +11,9 @@ from aioice import (
     ConnectionClosed,
     TransportPolicy,
 )
-from pyee.asyncio import AsyncIOEventEmitter
 
 from . import clock
+from .eventemitter import EventEmitter
 from .exceptions import InvalidStateError
 from .rtcconfiguration import RTCIceServer, RTCIceTransportPolicy
 from .stats import RTCIceCandidatePairStats, RTCIceCandidateStats, RTCStatsReport
@@ -190,7 +190,7 @@ def parse_stun_turn_uri(uri: str) -> dict[str, Any]:
     return parsed
 
 
-class RTCIceGatherer(AsyncIOEventEmitter):
+class RTCIceGatherer(EventEmitter):
     """
     The :class:`RTCIceGatherer` interface gathers local host, server reflexive
     and relay candidates, as well as enabling the retrieval of local
@@ -267,7 +267,7 @@ class RTCIceGatherer(AsyncIOEventEmitter):
         self.emit("statechange")
 
 
-class RTCIceTransport(AsyncIOEventEmitter):
+class RTCIceTransport(EventEmitter):
     """
     The :class:`RTCIceTransport` interface allows an application access to
     information about the Interactive Connectivity Establishment (ICE)
