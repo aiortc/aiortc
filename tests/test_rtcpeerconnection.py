@@ -5960,6 +5960,43 @@ a=rtpmap:8 PCMA/8000
         await pc2.close()
 
     @asynctest
+    async def test_setRemoteDescription_extmap_unusable_id(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        # Create an offer with IDs which cannot be used in packets.
+        pc1.addTrack(AudioStreamTrack())
+        await pc1.setLocalDescription(await pc1.createOffer())
+        parsed = SessionDescription.parse(pc1.localDescription.sdp)
+        parsed.media[0].extmap = [
+            ExtmapDescription(id=4096, uri="urn:ietf:params:rtp-hdrext:sdes:mid"),
+            ExtmapDescription(
+                id=256, uri="urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+            ),
+            ExtmapDescription(
+                id=255, uri="urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+            ),
+        ]
+        offer = RTCSessionDescription(sdp=str(parsed), type="offer")
+
+        # Check the answer only accepts the usable ID.
+        await pc2.setRemoteDescription(offer)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        answer = SessionDescription.parse(pc2.localDescription.sdp)
+        self.assertEqual(
+            answer.media[0].extmap,
+            [
+                ExtmapDescription(
+                    id=255, uri="urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+                ),
+            ],
+        )
+
+        # Close the connections.
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
     async def test_setRemoteDescription_no_common_audio(self) -> None:
         pc1 = RTCPeerConnection()
         pc2 = RTCPeerConnection()
