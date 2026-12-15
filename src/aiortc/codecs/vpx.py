@@ -18,7 +18,6 @@ MIN_BITRATE = 250000  # 250 kbps
 MAX_BITRATE = 1500000  # 1.5 Mbps
 
 MAX_FRAME_RATE = 30
-PACKET_MAX = 1300
 
 DESCRIPTOR_T = TypeVar("DESCRIPTOR_T", bound="VpxPayloadDescriptor")
 
@@ -178,7 +177,7 @@ class Vp8Encoder(Encoder):
         self.__target_bitrate = DEFAULT_BITRATE
 
     def encode(
-        self, frame: Frame, force_keyframe: bool = False
+        self, frame: Frame, *, force_keyframe: bool = False, max_payload_size: int
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, VideoFrame)
         if frame.format.name != "yuv420p":
@@ -231,13 +230,17 @@ class Vp8Encoder(Encoder):
             data_to_send += bytes(package)
 
         # Packetize.
-        payloads = self._packetize(data_to_send, self.picture_id)
+        payloads = self._packetize(
+            data_to_send, max_payload_size=max_payload_size, picture_id=self.picture_id
+        )
         timestamp = convert_timebase(frame.pts, frame.time_base, VIDEO_TIME_BASE)
         self.picture_id = (self.picture_id + 1) % (1 << 15)
         return payloads, timestamp
 
-    def pack(self, packet: Packet) -> tuple[list[bytes], int]:
-        payloads = self._packetize(bytes(packet), self.picture_id)
+    def pack(self, packet: Packet, *, max_payload_size: int) -> tuple[list[bytes], int]:
+        payloads = self._packetize(
+            bytes(packet), max_payload_size=max_payload_size, picture_id=self.picture_id
+        )
         timestamp = convert_timebase(packet.pts, packet.time_base, VIDEO_TIME_BASE)
         self.picture_id = (self.picture_id + 1) % (1 << 15)
         return payloads, timestamp
@@ -260,7 +263,9 @@ class Vp8Encoder(Encoder):
         self.__target_bitrate = bitrate
 
     @classmethod
-    def _packetize(cls, buffer: bytes, picture_id: int) -> list[bytes]:
+    def _packetize(
+        cls, buffer: bytes, *, max_payload_size: int, picture_id: int
+    ) -> list[bytes]:
         payloads = []
         descr = VpxPayloadDescriptor(
             partition_start=1, partition_id=0, picture_id=picture_id
@@ -269,7 +274,7 @@ class Vp8Encoder(Encoder):
         pos = 0
         while pos < length:
             descr_bytes = bytes(descr)
-            size = min(length - pos, PACKET_MAX - len(descr_bytes))
+            size = min(length - pos, max_payload_size - len(descr_bytes))
             payloads.append(descr_bytes + buffer[pos : pos + size])
             descr.partition_start = 0
             pos += size

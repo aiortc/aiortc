@@ -39,7 +39,7 @@ class PcmEncoder(Encoder):
         self.reset()
 
     def encode(
-        self, frame: Frame, force_keyframe: bool = False
+        self, frame: Frame, *, force_keyframe: bool = False, max_payload_size: int
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, AudioFrame)
         assert frame.format.name == "s16"
@@ -57,7 +57,7 @@ class PcmEncoder(Encoder):
             # No packets were returned due to buffering.
             return [], None
 
-    def pack(self, packet: Packet) -> tuple[list[bytes], int]:
+    def pack(self, packet: Packet, *, max_payload_size: int) -> tuple[list[bytes], int]:
         timestamp = convert_timebase(packet.pts, packet.time_base, TIME_BASE)
         return [bytes(packet)], timestamp
 

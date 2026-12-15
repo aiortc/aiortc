@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import logging
 import random
 import time
@@ -155,6 +156,8 @@ class RTCRtpSender:
         self.__mid: Optional[str] = None
         self.__rtp_exited = asyncio.Event()
         self.__rtp_header_extensions_map = rtp.HeaderExtensionsMap()
+        # The size of an RTP packet without its payload.
+        self.__rtp_overhead = 0
         self.__rtp_started = asyncio.Event()
         self.__rtp_task: Optional[asyncio.Future[None]] = None
         self.__rtp_history: dict[int, RtpPacket] = {}
@@ -335,6 +338,7 @@ class RTCRtpSender:
         # IDs of the latest negotiation.
         self.__transport._register_rtp_sender(self, parameters)
         self.__rtp_header_extensions_map.configure(parameters)
+        self.__rtp_overhead = self._measure_rtp_overhead()
 
         if not self.__started:
             self.__rtp_task = asyncio.ensure_future(self._run_rtp())
@@ -426,6 +430,24 @@ class RTCRtpSender:
             except ValueError:
                 pass
 
+    def _measure_rtp_overhead(self) -> int:
+        """
+        Measure the size of an RTP packet without its payload, including what
+        retransmitting it using RTX adds.
+        """
+        packet = RtpPacket()
+        self._set_header_extensions(
+            packet, audio_level=0 if self.__kind == "audio" else None
+        )
+        if self.__rtx_payload_type is not None:
+            packet = wrap_rtx(
+                packet,
+                payload_type=self.__rtx_payload_type,
+                sequence_number=0,
+                ssrc=self._rtx_ssrc,
+            )
+        return len(packet.serialize(self.__rtp_header_extensions_map))
+
     async def _next_encoded_frame(
         self, codec: RTCRtpCodecParameters, track: MediaStreamTrack
     ) -> Optional[RTCEncodedFrame]:
@@ -443,6 +465,8 @@ class RTCRtpSender:
         if self.__encoder is None:
             self.__encoder = get_encoder(codec)
 
+        max_payload_size = self.transport._max_rtp_length - self.__rtp_overhead
+
         if isinstance(data, Frame):
             # Encode the frame.
             if isinstance(data, AudioFrame):
@@ -451,11 +475,19 @@ class RTCRtpSender:
             force_keyframe = self.__force_keyframe
             self.__force_keyframe = False
             payloads, timestamp = await self.__loop.run_in_executor(
-                None, self.__encoder.encode, data, force_keyframe
+                None,
+                functools.partial(
+                    self.__encoder.encode,
+                    data,
+                    force_keyframe=force_keyframe,
+                    max_payload_size=max_payload_size,
+                ),
             )
         else:
             # Pack the pre-encoded data.
-            payloads, timestamp = self.__encoder.pack(data)
+            payloads, timestamp = self.__encoder.pack(
+                data, max_payload_size=max_payload_size
+            )
 
         # If the encoder did not return any payloads, return `None`.
         # This may be due to a delay caused by resampling.
@@ -586,13 +618,7 @@ class RTCRtpSender:
                         # frame (RFC 7741 section 4.1).
                         packet.marker = int(i == len(enc_frame.payloads) - 1)
 
-                    # set header extensions
-                    packet.extensions.abs_send_time = (
-                        clock.current_ntp_time() >> 14
-                    ) & 0x00FFFFFF
-                    packet.extensions.mid = self.__mid
-                    if enc_frame.audio_level is not None:
-                        packet.extensions.audio_level = (False, -enc_frame.audio_level)
+                    self._set_header_extensions(packet, enc_frame.audio_level)
 
                     # send packet
                     self.__log_debug("> %s", packet)
@@ -719,6 +745,16 @@ class RTCRtpSender:
             await self.transport._send_rtp(payload)
         except ConnectionError:
             pass
+
+    def _set_header_extensions(
+        self, packet: RtpPacket, audio_level: Optional[int]
+    ) -> None:
+        # The size of these only changes when parameters are negotiated, as their
+        # overhead is measured by `send()`.
+        packet.extensions.abs_send_time = (clock.current_ntp_time() >> 14) & 0x00FFFFFF
+        packet.extensions.mid = self.__mid
+        if audio_level is not None:
+            packet.extensions.audio_level = (False, -audio_level)
 
     def __log_warning(self, msg: str, *args: object) -> None:
         logger.warning(f"RTCRtpsender(%s) {msg}", self.__kind, *args)
