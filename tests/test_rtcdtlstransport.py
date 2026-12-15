@@ -79,6 +79,7 @@ class DummyRtpReceiver:
 
 
 class DummyRtpSender:
+    _rtx_ssrc = 0
     _ssrc = 0
 
     async def _handle_rtcp_packet(self, packet: AnyRtcpPacket) -> None:

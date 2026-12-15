@@ -290,6 +290,7 @@ class RtpReceiver(Protocol):
 
 
 class RtpSender(Protocol):
+    _rtx_ssrc: int
     _ssrc: int
 
     async def _handle_rtcp_packet(self, packet: AnyRtcpPacket) -> None: ...
@@ -789,6 +790,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
     ) -> None:
         self._rtp_header_extensions_map.configure(parameters)
         self._rtp_router.register_sender(sender, ssrc=sender._ssrc)
+        self._rtp_router.register_sender(sender, ssrc=sender._rtx_ssrc)
 
     async def _send_data(self, data: bytes) -> None:
         if self._state != State.CONNECTED:

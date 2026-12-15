@@ -33,16 +33,16 @@ RTCP_XR = 207
 
 RTCP_SDES_CNAME = 1
 
-RTCP_RTPFB_NACK = 1
+RTCP_RTPFB_NACK = 1  # Generic NACK (RFC 4585 section 6.2.1)
 
-RTCP_PSFB_PLI = 1
-RTCP_PSFB_SLI = 2
-RTCP_PSFB_RPSI = 3
-RTCP_PSFB_FIR = 4
-RTCP_PSFB_APP = 15
+RTCP_PSFB_PLI = 1  # Picture Loss Indication (RFC 4585 section 6.3.1)
+RTCP_PSFB_SLI = 2  # Slice Loss Indication (RFC 4585 section 6.3.2)
+RTCP_PSFB_RPSI = 3  # Reference Picture Selection Indication (RFC 4585 section 6.3.3)
+RTCP_PSFB_FIR = 4  # Full Intra Request (RFC 5104 section 4.3.1)
+RTCP_PSFB_APP = 15  # Application layer feedback (RFC 4585 section 6.4)
 
-RTCP_XR_RRTR = 4
-RTCP_XR_DLRR = 5
+RTCP_XR_RRTR = 4  # Receiver Reference Time Report (RFC 3611 section 4.4)
+RTCP_XR_DLRR = 5  # Delay since the Last Receiver Report (RFC 3611 section 4.5)
 
 
 @dataclass

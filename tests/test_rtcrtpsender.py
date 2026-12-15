@@ -21,6 +21,7 @@ from aiortc.rtcrtpparameters import (
     RTCRtpCodecCapability,
     RTCRtpCodecParameters,
     RTCRtpHeaderExtensionCapability,
+    RTCRtpHeaderExtensionParameters,
     RTCRtpSendParameters,
 )
 from aiortc.rtcrtpsender import RTCEncodedFrame, RTCRtpSender, RtpTimeline
@@ -31,6 +32,7 @@ from aiortc.rtp import (
     RTCP_RTPFB_NACK,
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
+    HeaderExtensionsMap,
     RtcpByePacket,
     RtcpPsfbPacket,
     RtcpReceiverInfo,
@@ -176,6 +178,23 @@ async def receive_frame(datagrams: asyncio.Queue[bytes]) -> list[bytes]:
     return frame
 
 
+def receiver_report(ssrc: int, highest_sequence: int) -> RtcpRrPacket:
+    return RtcpRrPacket(
+        ssrc=1234,
+        reports=[
+            RtcpReceiverInfo(
+                ssrc=ssrc,
+                fraction_lost=0,
+                packets_lost=0,
+                highest_sequence=highest_sequence,
+                jitter=0,
+                lsr=0,
+                dlsr=0,
+            )
+        ],
+    )
+
+
 def timestamp_steps(timestamps: list[int]) -> list[int]:
     """
     Return the steps between consecutive RTP timestamps.
@@ -310,6 +329,35 @@ class RTCRtpSenderTest(TestCase):
             await sender.stop()
 
     @asynctest
+    async def test_handle_rtcp_nack_rtx(self) -> None:
+        """
+        A NACK for the RTX SSRC is counted but does not retransmit media packets.
+        """
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            datagrams = capture_rtp_datagrams(local_transport)
+            track = QueuedPacketStreamTrack()
+            sender = RTCRtpSender(track, local_transport)
+            await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC, VP8_RTX_CODEC]))
+
+            track.queue_packet(100)
+            [datagram] = await receive_frame(datagrams)
+            await sender._handle_rtcp_packet(
+                RtcpRtpfbPacket(
+                    fmt=RTCP_RTPFB_NACK,
+                    ssrc=1234,
+                    media_ssrc=sender._rtx_ssrc,
+                    lost=[RtpPacket.parse(datagram).sequence_number],
+                )
+            )
+            self.assertTrue(datagrams.empty())
+
+            report = await sender.getStats()
+            [outbound_rtp] = stats_of_type(report, RTCOutboundRtpStreamStats)
+            self.assertEqual(outbound_rtp.nackCount, 1)
+
+            await sender.stop()
+
+    @asynctest
     async def test_handle_rtcp_nack_budget(self) -> None:
         """
         Retransmissions requested by NACKs do not outnumber the packets sent.
@@ -405,6 +453,28 @@ class RTCRtpSenderTest(TestCase):
             await sender._handle_rtcp_packet(packet)
 
             # clean shutdown
+            await sender.stop()
+
+    @asynctest
+    async def test_handle_rtcp_keyframe_request_rtx(self) -> None:
+        """
+        A PLI or FIR for the RTX SSRC does not request a keyframe.
+        """
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+            await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC, VP8_RTX_CODEC]))
+
+            for fmt in [RTCP_PSFB_FIR, RTCP_PSFB_PLI]:
+                for media_ssrc, count in [(sender._rtx_ssrc, 0), (sender._ssrc, 1)]:
+                    with (
+                        self.subTest(fmt=fmt, count=count),
+                        patch.object(sender, "_send_keyframe") as mock_send_keyframe,
+                    ):
+                        await sender._handle_rtcp_packet(
+                            RtcpPsfbPacket(fmt=fmt, ssrc=1234, media_ssrc=media_ssrc)
+                        )
+                        self.assertEqual(mock_send_keyframe.call_count, count)
+
             await sender.stop()
 
     @asynctest
@@ -1079,6 +1149,148 @@ class RTCRtpSenderTest(TestCase):
             await sender.stop()
 
     @asynctest
+    async def test_mid(self) -> None:
+        """
+        The MID is sent on each SSRC until a report block acknowledges it.
+        """
+        extensions_map = HeaderExtensionsMap()
+        queue: asyncio.Queue[RtpPacket] = asyncio.Queue()
+
+        async def mock_send_rtp(data: bytes) -> None:
+            if not is_rtcp(data):
+                await queue.put(RtpPacket.parse(data, extensions_map))
+
+        parameters = RTCRtpSendParameters(
+            codecs=[
+                VP8_CODEC,
+                RTCRtpCodecParameters(
+                    mimeType="video/rtx",
+                    clockRate=90000,
+                    payloadType=101,
+                    parameters={"apt": 100},
+                ),
+            ],
+            headerExtensions=HEADER_EXTENSIONS["video"],
+            muxId="0",
+        )
+        extensions_map.configure(parameters)
+
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            local_transport._send_rtp = mock_send_rtp  # type: ignore
+
+            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+            await sender.send(parameters)
+
+            packet = await queue.get()
+            self.assertEqual(packet.extensions.mid, "0")
+
+            await sender._handle_rtcp_packet(
+                receiver_report(sender._ssrc, packet.sequence_number)
+            )
+            while packet.extensions.mid is not None:
+                packet = await queue.get()
+
+            await sender._retransmit(packet.sequence_number)
+            rtx = packet
+            while rtx.payload_type != 101:
+                rtx = await queue.get()
+            self.assertEqual(rtx.extensions.mid, "0")
+
+            report = receiver_report(sender._rtx_ssrc, rtx.sequence_number)
+            self.assertEqual(local_transport._rtp_router.route_rtcp(report), {sender})
+            await sender._handle_rtcp_packet(report)
+            await sender._retransmit(packet.sequence_number)
+            rtx = packet
+            while rtx.payload_type != 101:
+                rtx = await queue.get()
+            self.assertIsNone(rtx.extensions.mid)
+
+            await sender.stop()
+
+    @asynctest
+    async def test_mid_renegotiated(self) -> None:
+        """
+        Reports on packets sent before the MID was negotiated do not acknowledge it.
+        """
+        extensions_map = HeaderExtensionsMap()
+        parameters = RTCRtpSendParameters(
+            codecs=[VP8_CODEC],
+            headerExtensions=HEADER_EXTENSIONS["video"],
+            muxId="0",
+        )
+        extensions_map.configure(parameters)
+
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            datagrams = capture_rtp_datagrams(local_transport)
+            track = QueuedPacketStreamTrack()
+            sender = RTCRtpSender(track, local_transport)
+
+            async def send_packet() -> RtpPacket:
+                track.queue_packet(100)
+                [datagram] = await receive_frame(datagrams)
+                return RtpPacket.parse(datagram, extensions_map)
+
+            await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC], muxId="0"))
+            packet = await send_packet()
+            self.assertIsNone(packet.extensions.mid)
+            report = receiver_report(sender._ssrc, packet.sequence_number)
+            await sender._handle_rtcp_packet(report)
+
+            await sender.send(parameters)
+            packet = await send_packet()
+            self.assertEqual(packet.extensions.mid, "0")
+
+            # A late report does not cover the packets which carry the MID.
+            await sender._handle_rtcp_packet(report)
+            packet = await send_packet()
+            self.assertEqual(packet.extensions.mid, "0")
+
+            await sender._handle_rtcp_packet(
+                receiver_report(sender._ssrc, packet.sequence_number)
+            )
+            packet = await send_packet()
+            self.assertIsNone(packet.extensions.mid)
+
+            await sender.stop()
+
+    @asynctest
+    async def test_mid_two_byte_header(self) -> None:
+        """
+        A MID which needs two-byte header extensions is always sent.
+        """
+        for mid, mid_id in [("a" * 17, 1), ("0", 15)]:
+            with self.subTest(mid=mid, mid_id=mid_id):
+                parameters = RTCRtpSendParameters(
+                    codecs=[VP8_CODEC],
+                    headerExtensions=[
+                        RTCRtpHeaderExtensionParameters(
+                            id=mid_id, uri="urn:ietf:params:rtp-hdrext:sdes:mid"
+                        ),
+                        HEADER_EXTENSIONS["video"][1],
+                    ],
+                    muxId=mid,
+                )
+                extensions_map = HeaderExtensionsMap()
+                extensions_map.configure(parameters)
+
+                async with dummy_dtls_transport_pair() as (local_transport, _):
+                    datagrams = capture_rtp_datagrams(local_transport)
+                    track = QueuedPacketStreamTrack()
+                    sender = RTCRtpSender(track, local_transport)
+                    await sender.send(parameters)
+
+                    for _ in range(2):
+                        track.queue_packet(100)
+                        [datagram] = await receive_frame(datagrams)
+                        packet = RtpPacket.parse(datagram, extensions_map)
+                        self.assertEqual(packet.extensions.mid, mid)
+                        await sender._handle_rtcp_packet(
+                            receiver_report(sender._ssrc, packet.sequence_number)
+                        )
+
+                    await sender.stop()
+
+    @asynctest
     async def test_stats_frames(self) -> None:
         """
         Video frames are counted once encoded, and once all their packets are sent.
@@ -1329,6 +1541,47 @@ class RTCRtpSenderTest(TestCase):
                     self.assertEqual(len(datagram), MAX_DATAGRAM_LENGTH)
 
                     await sender.stop()
+
+    @asynctest
+    async def test_video_datagram_size_mid_acknowledged(self) -> None:
+        """
+        Packets grow once the MID is no longer sent, first on the SSRC and then
+        on the RTX SSRC.
+        """
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            datagrams = capture_rtp_datagrams(local_transport)
+            track = QueuedPacketStreamTrack()
+            sender = RTCRtpSender(track, local_transport)
+            await sender.send(
+                RTCRtpSendParameters(
+                    codecs=[VP8_CODEC, VP8_RTX_CODEC],
+                    headerExtensions=HEADER_EXTENSIONS["video"],
+                    muxId="0",
+                )
+            )
+
+            # The MID "0" takes 4 bytes, including padding. The packet is acknowledged
+            # once its size was checked.
+            for acked_ssrc, size in [
+                (sender._ssrc, MAX_DATAGRAM_LENGTH - 2),
+                (sender._rtx_ssrc, MAX_DATAGRAM_LENGTH - 2 - 4),
+                (None, MAX_DATAGRAM_LENGTH - 2),
+            ]:
+                track.queue_packet(MAX_DATAGRAM_LENGTH)
+                frame = await receive_frame(datagrams)
+                self.assertEqual(len(frame[0]), size)
+
+                await sender._retransmit(RtpPacket.parse(frame[0]).sequence_number)
+                datagram = await asyncio.wait_for(datagrams.get(), timeout=2)
+                self.assertEqual(len(datagram), MAX_DATAGRAM_LENGTH)
+
+                for packet in map(RtpPacket.parse, [frame[-1], datagram]):
+                    if packet.ssrc == acked_ssrc:
+                        await sender._handle_rtcp_packet(
+                            receiver_report(packet.ssrc, packet.sequence_number)
+                        )
+
+            await sender.stop()
 
     @asynctest
     async def test_video_datagram_size_renegotiated(self) -> None:
