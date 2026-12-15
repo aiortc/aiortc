@@ -1690,6 +1690,134 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(server_channels[0].readyState, "closed")
 
     @asynctest
+    async def test_connect_then_client_stops_after_ice(self) -> None:
+        async with client_and_server() as (client, server):
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+            await wait_for_outcome(client, server)
+
+            # The DTLS transport has not noticed that ICE is closed yet, so
+            # sending the ABORT fails.
+            await client.transport.transport.stop()
+            self.assertEqual(client.transport.state, "connected")
+            self.assertEqual(client.state, "connected")
+            await client.stop()
+            self.assertEqual(client.state, "closed")
+
+    @asynctest
+    async def test_connect_then_server_closes_dtls(self) -> None:
+        async with client_and_server() as (client, server):
+            # Create a data channel on both sides.
+            parameters = RTCDataChannelParameters(label="chat", negotiated=True, id=100)
+            channel_client = RTCDataChannel(client, parameters)
+            channel_server = RTCDataChannel(server, parameters)
+            events = []
+            channel_client.on("close", lambda: events.append("client close"))
+            channel_server.on("close", lambda: events.append("server close"))
+
+            # Connect.
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+            await wait_for_outcome(client, server)
+            self.assertEqual(channel_client.readyState, "open")
+            self.assertEqual(channel_server.readyState, "open")
+
+            # Only the DTLS transport is stopped, so no ABORT is sent.
+            await server.transport.stop()
+            await asyncio.sleep(0.1)
+            self.assertEqual(client.state, "closed")
+            self.assertEqual(server.state, "closed")
+            self.assertEqual(channel_client.readyState, "closed")
+            self.assertEqual(channel_server.readyState, "closed")
+            self.assertEqual(sorted(events), ["client close", "server close"])
+
+            # Sending is refused.
+            with self.assertRaises(InvalidStateError):
+                channel_client.send("hello")
+
+    @asynctest
+    async def test_connect_interrupted_closes_data_channels(self) -> None:
+        async with client_and_server() as (client, server):
+            # Create data channels with and without a stream identifier.
+            channels = [
+                RTCDataChannel(client, RTCDataChannelParameters(label="one", id=100)),
+                RTCDataChannel(client, RTCDataChannelParameters(label="two")),
+                RTCDataChannel(client, RTCDataChannelParameters(label="three")),
+            ]
+            events = []
+            for channel in channels:
+                channel.on("close", lambda label=channel.label: events.append(label))
+
+            # The server does not start, so the association is not established.
+            await client.start(server.getCapabilities(), server.port)
+            await asyncio.sleep(0.1)
+            self.assertEqual(client.state, "connecting")
+            for channel in channels:
+                self.assertEqual(channel.readyState, "connecting")
+
+            await client.stop()
+            self.assertEqual(client.state, "closed")
+            for channel in channels:
+                self.assertEqual(channel.readyState, "closed")
+            self.assertEqual(events, ["one", "two", "three"])
+
+    @asynctest
+    async def test_connect_then_close_handler_closes_data_channel(self) -> None:
+        async with client_and_server() as (client, server):
+            channel1 = RTCDataChannel(
+                client, RTCDataChannelParameters(label="one", negotiated=True, id=100)
+            )
+            channel2 = RTCDataChannel(
+                client, RTCDataChannelParameters(label="two", negotiated=True, id=102)
+            )
+            events = []
+            channel1.on("close", channel2.close)
+            channel1.on("close", lambda: events.append("one"))
+            channel2.on("close", lambda: events.append("two"))
+
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+            await wait_for_outcome(client, server)
+
+            await client.stop()
+            self.assertEqual(channel1.readyState, "closed")
+            self.assertEqual(channel2.readyState, "closed")
+            self.assertEqual(sorted(events), ["one", "two"])
+
+    @asynctest
+    async def test_connect_then_close_handler_creates_data_channel(self) -> None:
+        for parameters in [
+            RTCDataChannelParameters(label="chat"),
+            RTCDataChannelParameters(label="chat", negotiated=True, id=100),
+        ]:
+            with self.subTest(parameters=parameters):
+                async with client_and_server() as (client, server):
+                    channels: list[RTCDataChannel] = []
+
+                    def create_channel() -> None:
+                        # Guard against closing the new data channels endlessly.
+                        self.assertLess(len(channels), 10)
+                        channel = RTCDataChannel(client, parameters)
+                        channel.on("close", create_channel)
+                        channels.append(channel)
+
+                    create_channel()
+                    await server.start(client.getCapabilities(), client.port)
+                    await client.start(server.getCapabilities(), server.port)
+                    await wait_for_outcome(client, server)
+
+                    # The server aborts the association, a new data channel is created.
+                    await server.stop()
+                    await asyncio.sleep(0.1)
+                    self.assertEqual(client.state, "closed")
+                    self.assertEqual(len(channels), 2)
+                    self.assertEqual(channels[0].readyState, "closed")
+
+                    # The new data channel is closed when the transport is stopped.
+                    await client.stop()
+                    self.assertEqual(channels[1].readyState, "closed")
+
+    @asynctest
     async def test_connect_then_server_creates_data_channel(self) -> None:
         async with client_and_server() as (client, server):
             client_channels = track_channels(client)

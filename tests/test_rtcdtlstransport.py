@@ -51,16 +51,26 @@ RTCP = load("rtcp_sr.bin")
 
 
 class BrokenDataReceiver:
+    def __init__(self) -> None:
+        self.disconnected = False
+
     async def _handle_data(self, data: bytes) -> None:
         raise Exception("some error")
+
+    def _handle_disconnect(self) -> None:
+        self.disconnected = True
 
 
 class DummyDataReceiver:
     def __init__(self) -> None:
         self.data: list[bytes] = []
+        self.disconnected = False
 
     async def _handle_data(self, data: bytes) -> None:
         self.data.append(data)
+
+    def _handle_disconnect(self) -> None:
+        self.disconnected = True
 
 
 class DummyRtpReceiver:
@@ -259,12 +269,16 @@ class RTCDtlsTransportTest(TestCase):
         await session2._send_data(b"pong")
         await asyncio.sleep(0.1)
         self.assertEqual(receiver1.data, [b"pong"])
+        self.assertFalse(receiver1.disconnected)
+        self.assertFalse(receiver2.disconnected)
 
-        # shutdown
+        # Shutdown.
         await session1.stop()
         await asyncio.sleep(0.1)
         self.assertEqual(session1.state, "closed")
         self.assertEqual(session2.state, "closed")
+        self.assertTrue(receiver1.disconnected)
+        self.assertTrue(receiver2.disconnected)
 
         # try closing again
         await session1.stop()
@@ -285,18 +299,21 @@ class RTCDtlsTransportTest(TestCase):
 
         certificate2 = RTCCertificate.generateCertificate()
         session2 = RTCDtlsTransport(transport2, [certificate2])
-        session2._register_data_receiver(BrokenDataReceiver())
+        receiver2 = BrokenDataReceiver()
+        session2._register_data_receiver(receiver2)
 
         await asyncio.gather(
             session1.start(session2.getLocalParameters()),
             session2.start(session1.getLocalParameters()),
         )
 
-        # send encypted data
+        # Send encrypted data, the error closes the transport.
         await session1._send_data(b"ping")
         await asyncio.sleep(0.1)
+        self.assertEqual(session2.state, "closed")
+        self.assertTrue(receiver2.disconnected)
 
-        # shutdown
+        # Shutdown.
         await session1.stop()
         await session2.stop()
 
