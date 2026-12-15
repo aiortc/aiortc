@@ -1670,6 +1670,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         if len(set(mids)) != len(mids):
             raise ValueError("Duplicate MID in description")
 
+        # Reject MIDs which do not fit in an RTP header extension (RFC 8285
+        # section 4.3).
+        if any(len(mid.encode("utf8")) > 255 for mid in mids):
+            raise ValueError("MID in description is too long")
+
         # A re-offer keeps the media sections, except rejected ones which may be
         # recycled (RFC 8829 section 5.2.2).
         if description.type == "offer":
