@@ -4,7 +4,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from aiortc.rtcdtlstransport import (
-    DTLS_MAX_DATAGRAM_LENGTH,
+    MAX_DATAGRAM_LENGTH,
     SRTP_AEAD_AES_256_GCM,
     SRTP_AES128_CM_SHA1_80,
     RTCCertificate,
@@ -172,7 +172,7 @@ class PackDtlsRecordsTest(TestCase):
 
     def test_large_record(self) -> None:
         small = dtls_plaintext(100)
-        large = dtls_plaintext(DTLS_MAX_DATAGRAM_LENGTH)
+        large = dtls_plaintext(MAX_DATAGRAM_LENGTH)
         self.assertEqual(pack_dtls_records(large), [large])
         self.assertEqual(
             pack_dtls_records(small + large + small), [small, large, small]
@@ -657,11 +657,11 @@ class RTCDtlsTransportTest(TestCase):
         for datagrams in [datagrams1, datagrams2]:
             self.assertGreater(sum(len(datagram) for datagram in datagrams), 2000)
             for datagram in datagrams:
-                self.assertLessEqual(len(datagram), DTLS_MAX_DATAGRAM_LENGTH)
+                self.assertLessEqual(len(datagram), MAX_DATAGRAM_LENGTH)
 
             # The certificate is split into records which fill the MTU.
             self.assertIn(
-                DTLS_MAX_DATAGRAM_LENGTH,
+                MAX_DATAGRAM_LENGTH,
                 [dtls_record_length(datagram, 0) for datagram in datagrams],
             )
 

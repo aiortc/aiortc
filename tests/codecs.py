@@ -11,6 +11,9 @@ from av.packet import Packet
 
 from .utils import TestCase
 
+# The payload limit to test encoders with, senders determine the actual limit.
+MAX_PAYLOAD_SIZE = 1200
+
 
 class CodecTestCase(TestCase):
     def assertAudioFrame(
@@ -135,7 +138,9 @@ class CodecTestCase(TestCase):
         )
         for i, frame in enumerate(input_frames):
             # encode
-            packages, timestamp = encoder.encode(frame)
+            packages, timestamp = encoder.encode(
+                frame, max_payload_size=MAX_PAYLOAD_SIZE
+            )
             self.assertEqual(timestamp, i * codec.clockRate * AUDIO_PTIME)
 
             if i not in drop:
@@ -173,7 +178,9 @@ class CodecTestCase(TestCase):
         )
         for i, frame in enumerate(input_frames):
             # encode
-            packages, timestamp = encoder.encode(frame)
+            packages, timestamp = encoder.encode(
+                frame, max_payload_size=MAX_PAYLOAD_SIZE
+            )
 
             # depacketize
             data = b""

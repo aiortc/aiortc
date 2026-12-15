@@ -15,7 +15,7 @@ from aiortc.codecs.h264 import (
 from aiortc.jitterbuffer import JitterFrame
 from aiortc.rtcrtpparameters import RTCRtpCodecParameters
 
-from .codecs import CodecTestCase
+from .codecs import MAX_PAYLOAD_SIZE, CodecTestCase
 from .utils import load
 
 H264_CODEC = RTCRtpCodecParameters(
@@ -101,7 +101,7 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        packages, timestamp = encoder.encode(frame)
+        packages, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertGreaterEqual(len(packages), 1)
         self.assertEqual(timestamp, 0)
 
@@ -110,19 +110,21 @@ class H264Test(CodecTestCase):
 
         # first keyframe
         frame = self.create_video_frame(width=1280, height=720, pts=0)
-        payloads, timestamp = encoder.encode(frame)
+        payloads, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertGreaterEqual(len(payloads), 3)
         self.assertEqual(timestamp, 0)
 
         # delta frame
         frame = self.create_video_frame(width=1280, height=720, pts=3000)
-        payloads, timestamp = encoder.encode(frame)
+        payloads, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertGreaterEqual(len(payloads), 1)
         self.assertEqual(timestamp, 3000)
 
         # force keyframe
         frame = self.create_video_frame(width=1280, height=720, pts=6000)
-        payloads, timestamp = encoder.encode(frame, force_keyframe=True)
+        payloads, timestamp = encoder.encode(
+            frame, force_keyframe=True, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertGreaterEqual(len(payloads), 3)
         self.assertEqual(timestamp, 6000)
 
@@ -130,7 +132,7 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         packet = self.create_packet(payload=bytes([0, 0, 1, 0]), pts=1)
-        payloads, timestamp = encoder.pack(packet)
+        payloads, timestamp = encoder.pack(packet, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertEqual(payloads, [b"\x00"])
         self.assertEqual(timestamp, 90)
 
@@ -138,14 +140,14 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        encoder.encode(frame)
+        encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         frame = self.create_video_frame(width=640, height=480, pts=3000)
-        encoder.encode(frame)
+        encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
 
         # After a reset, a new source can restart its timestamps.
         encoder.reset()
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        payloads, timestamp = encoder.encode(frame)
+        payloads, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertGreaterEqual(len(payloads), 1)
         self.assertEqual(timestamp, 0)
 
@@ -154,9 +156,9 @@ class H264Test(CodecTestCase):
         self.assertEqual(encoder.target_bitrate, 1000000)
 
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        packages, timestamp = encoder.encode(frame)
+        packages, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertGreaterEqual(len(packages), 1)
-        self.assertTrue(len(packages[0]) < 1300)
+        self.assertTrue(len(packages[0]) < MAX_PAYLOAD_SIZE)
         self.assertEqual(timestamp, 0)
 
         # change target bitrate
@@ -164,9 +166,9 @@ class H264Test(CodecTestCase):
         self.assertEqual(encoder.target_bitrate, 1200000)
 
         frame = self.create_video_frame(width=640, height=480, pts=3000)
-        packages, timestamp = encoder.encode(frame)
+        packages, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
         self.assertGreaterEqual(len(packages), 1)
-        self.assertTrue(len(packages[0]) < 1300)
+        self.assertTrue(len(packages[0]) < MAX_PAYLOAD_SIZE)
         self.assertEqual(timestamp, 3000)
 
     def test_roundtrip_1280_720(self) -> None:
@@ -225,34 +227,81 @@ class H264Test(CodecTestCase):
 
     def test_packetize_one_small(self) -> None:
         packages = [bytes([0xFF, 0xFF])]
-        packetize_packages = H264Encoder._packetize(packages)
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertListEqual(packages, packetize_packages)
 
-        packages = [bytes([0xFF]) * 1300]
-        packetize_packages = H264Encoder._packetize(packages)
+        packages = [bytes([0xFF]) * MAX_PAYLOAD_SIZE]
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertListEqual(packages, packetize_packages)
 
     def test_packetize_one_big(self) -> None:
-        packages = [bytes([0xFF, 0xFF] * 1000)]
-        packetize_packages = H264Encoder._packetize(packages)
+        packages = [bytes([0xFF]) * (MAX_PAYLOAD_SIZE + 1)]
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertEqual(len(packetize_packages), 2)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 28)
         self.assertEqual(packetize_packages[1][0] & 0x1F, 28)
+        for package in packetize_packages:
+            self.assertLessEqual(len(package), MAX_PAYLOAD_SIZE)
+
+        packages = [bytes([0xFF, 0xFF] * 1000)]
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
+        self.assertEqual(len(packetize_packages), 2)
+        self.assertEqual(packetize_packages[0][0] & 0x1F, 28)
+        self.assertEqual(packetize_packages[1][0] & 0x1F, 28)
+        for package in packetize_packages:
+            self.assertLessEqual(len(package), MAX_PAYLOAD_SIZE)
 
     def test_packetize_two_small(self) -> None:
         packages = [bytes([0x01, 0xFF]), bytes([0xFF, 0xFF])]
-        packetize_packages = H264Encoder._packetize(packages)
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertEqual(len(packetize_packages), 1)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
 
+        # STAP-A aggregates two NAL units when the result fits in
+        # MAX_PAYLOAD_SIZE (1-byte STAP-A header plus 2-byte length
+        # prefix per NAL unit).
+        first_len = MAX_PAYLOAD_SIZE // 2 - 3
+        second_len = MAX_PAYLOAD_SIZE - 5 - first_len
+        nalu1 = bytes([0x01]) + bytes(first_len - 1)
+        nalu2 = bytes([0x01]) + bytes(second_len - 1)
+        packetize_packages = H264Encoder._packetize(
+            [nalu1, nalu2], max_payload_size=MAX_PAYLOAD_SIZE
+        )
+        self.assertEqual(len(packetize_packages), 1)
+        self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
+        self.assertEqual(len(packetize_packages[0]), MAX_PAYLOAD_SIZE)
+
+        # One byte over MAX_PAYLOAD_SIZE splits them into separate packets.
+        nalu2_over = nalu2 + b"\x00"
+        packetize_packages = H264Encoder._packetize(
+            [nalu1, nalu2_over], max_payload_size=MAX_PAYLOAD_SIZE
+        )
+        self.assertEqual(packetize_packages, [nalu1, nalu2_over])
+        for package in packetize_packages:
+            self.assertLessEqual(len(package), MAX_PAYLOAD_SIZE)
+
     def test_packetize_multiple_small(self) -> None:
         packages = [bytes([0x01, 0xFF])] * 9
-        packetize_packages = H264Encoder._packetize(packages)
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertEqual(len(packetize_packages), 1)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
 
         packages = [bytes([0x01, 0xFF])] * 10
-        packetize_packages = H264Encoder._packetize(packages)
+        packetize_packages = H264Encoder._packetize(
+            packages, max_payload_size=MAX_PAYLOAD_SIZE
+        )
         self.assertEqual(len(packetize_packages), 2)
         self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
         self.assertEqual(packetize_packages[1], packages[-1])
@@ -261,7 +310,9 @@ class H264Test(CodecTestCase):
         encoder = get_encoder(H264_CODEC)
         for pts, keyframe in [(0, True), (3000, False)]:
             frame = self.create_video_frame(width=640, height=480, pts=pts)
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(
+                frame, max_payload_size=MAX_PAYLOAD_SIZE
+            )
             data = b"".join(h264_depayload(p) for p in payloads)
             self.assertEqual(h264_is_keyframe(data), keyframe)
 

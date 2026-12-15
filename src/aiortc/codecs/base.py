@@ -15,12 +15,22 @@ class Decoder(metaclass=ABCMeta):
 class Encoder(metaclass=ABCMeta):
     @abstractmethod
     def encode(
-        self, frame: Frame, force_keyframe: bool = False
+        self, frame: Frame, *, force_keyframe: bool = False, max_payload_size: int
     ) -> tuple[list[bytes], int]:
+        """
+        Encode a frame into RTP payloads.
+
+        Video payloads are at most `max_payload_size` bytes. Audio encoders
+        ignore this limit, as their payloads are small.
+        """
         pass  # pragma: no cover
 
     @abstractmethod
-    def pack(self, packet: Packet) -> tuple[list[bytes], int]:
+    def pack(self, packet: Packet, *, max_payload_size: int) -> tuple[list[bytes], int]:
+        """
+        Split a pre-encoded packet into RTP payloads, with the same limit as
+        :meth:`encode`.
+        """
         pass  # pragma: no cover
 
     @abstractmethod

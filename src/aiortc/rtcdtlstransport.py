@@ -41,9 +41,9 @@ V = TypeVar("V")
 
 logger = logging.getLogger(__name__)
 
-# The maximum size of a DTLS datagram, a safe path MTU which avoids IP
-# fragmentation (RFC 8261 section 5).
-DTLS_MAX_DATAGRAM_LENGTH = 1200
+# The maximum size of a DTLS or SRTP datagram, a safe path MTU which avoids IP
+# fragmentation (RFC 8261 section 5, RFC 8085 section 3.2).
+MAX_DATAGRAM_LENGTH = 1200
 
 # Mapping of supported `RTCDtlsFingerprint` algorithms to the
 # corresponding argument for `x509.Certificate.fingerprint`.
@@ -60,6 +60,7 @@ class SRTPProtectionProfile:
     openssl_profile: bytes
     key_length: int
     salt_length: int
+    tag_length: int
 
     def get_key_and_salt(self, src: bytes, idx: int) -> bytes:
         key_start = idx * self.key_length
@@ -75,18 +76,21 @@ SRTP_AEAD_AES_256_GCM = SRTPProtectionProfile(
     openssl_profile=b"SRTP_AEAD_AES_256_GCM",
     key_length=32,
     salt_length=12,
+    tag_length=16,
 )
 SRTP_AEAD_AES_128_GCM = SRTPProtectionProfile(
     libsrtp_profile=Policy.SRTP_PROFILE_AEAD_AES_128_GCM,
     openssl_profile=b"SRTP_AEAD_AES_128_GCM",
     key_length=16,
     salt_length=12,
+    tag_length=16,
 )
 SRTP_AES128_CM_SHA1_80 = SRTPProtectionProfile(
     libsrtp_profile=Policy.SRTP_PROFILE_AES128_CM_SHA1_80,
     openssl_profile=b"SRTP_AES128_CM_SHA1_80",
     key_length=16,
     salt_length=14,
+    tag_length=10,
 )
 
 # AES-GCM may not be available depending on how libsrtp2 was built.
@@ -158,14 +162,14 @@ def pack_dtls_records(data: bytes) -> list[bytes]:
     Pack consecutive DTLS records into datagrams.
 
     Records are never split, and a datagram only exceeds
-    `DTLS_MAX_DATAGRAM_LENGTH` if a single record does.
+    `MAX_DATAGRAM_LENGTH` if a single record does.
     """
     datagrams: list[bytes] = []
     start = 0
     pos = 0
     while pos < len(data):
         end = pos + dtls_record_length(data, pos)
-        if end - start > DTLS_MAX_DATAGRAM_LENGTH and pos > start:
+        if end - start > MAX_DATAGRAM_LENGTH and pos > start:
             datagrams.append(data[start:pos])
             start = pos
         pos = end
@@ -447,6 +451,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         # SRTP
         self._rx_srtp: Session = None
         self._tx_srtp: Session = None
+        self.__srtp_tag_length = 0
 
         # SSL
         self._srtp_profiles = SRTP_PROFILES
@@ -565,6 +570,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         tx_policy.allow_repeat_tx = True
         tx_policy.window_size = 1024
         self._tx_srtp = Session(tx_policy)
+        self.__srtp_tag_length = srtp_profile.tag_length
 
     async def start(self, remoteParameters: RTCDtlsParameters) -> None:
         """
@@ -593,7 +599,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
             )
         )
         # Size records to fit the path MTU (RFC 6347 section 4.1.1).
-        self._ssl.set_ciphertext_mtu(DTLS_MAX_DATAGRAM_LENGTH)
+        self._ssl.set_ciphertext_mtu(MAX_DATAGRAM_LENGTH)
         if self._role == "server":
             self._ssl.set_accept_state()
         else:
@@ -698,6 +704,13 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         receiver = self._rtp_router.route_rtp(packet)
         if receiver is not None:
             await receiver._handle_rtp_packet(packet, arrival_time_ms=arrival_time_ms)
+
+    @property
+    def _max_rtp_length(self) -> int:
+        """
+        The maximum size of an RTP packet, before it is encrypted.
+        """
+        return MAX_DATAGRAM_LENGTH - self.__srtp_tag_length
 
     async def _recv_next(self) -> None:
         # get timeout, with DTLS 1.3 the last flight may need to be
