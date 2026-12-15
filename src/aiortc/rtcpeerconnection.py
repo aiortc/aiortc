@@ -147,6 +147,10 @@ def find_common_header_extensions(
 ) -> list[RTCRtpHeaderExtensionParameters]:
     common: list[RTCRtpHeaderExtensionParameters] = []
     for rx in remote_extensions:
+        # Only IDs up to 255 can identify an extension in a packet (RFC 8285
+        # sections 4.3 and 7).
+        if rx.id > 255:
+            continue
         # Without attributes, a URI must not appear twice (RFC 8285 section 5).
         if any(x.uri == rx.uri for x in common):
             continue
