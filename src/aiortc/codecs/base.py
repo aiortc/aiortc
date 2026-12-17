@@ -14,12 +14,15 @@ class Decoder(metaclass=ABCMeta):
         pass  # pragma: no cover
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class EncoderConfig:
     """
     The settings an encoder applies to the frames it encodes, which can change
     from one frame to the next.
     """
+
+    content_hint: str = ""
+    "The content hint of the track, see :attr:`MediaStreamTrack.contentHint`."
 
     max_payload_size: int
     "The maximum size of an RTP payload, in bytes."

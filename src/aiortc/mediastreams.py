@@ -12,6 +12,10 @@ from av.packet import Packet
 from .eventemitter import EventEmitter
 
 AUDIO_PTIME = 0.020  # 20ms audio packetization
+CONTENT_HINTS = {
+    "audio": ["", "speech", "speech-recognition", "music"],
+    "video": ["", "motion", "detail", "text"],
+}
 VIDEO_CLOCK_RATE = 90000
 VIDEO_PTIME = 1 / 30  # 30fps
 VIDEO_TIME_BASE = fractions.Fraction(1, VIDEO_CLOCK_RATE)
@@ -56,8 +60,27 @@ class MediaStreamTrack(EventEmitter, metaclass=ABCMeta):
 
     def __init__(self) -> None:
         super().__init__()
+        self.__content_hint = ""
         self.__ended = False
         self._id = str(uuid.uuid4())
+
+    @property
+    def contentHint(self) -> str:
+        """
+        A hint of the type of content in the track, which guides how it is
+        encoded, or `""` if none is given.
+
+        Audio tracks accept `"speech"`, `"speech-recognition"` and `"music"`,
+        video tracks `"motion"`, `"detail"` and `"text"`. Other values are
+        ignored.
+        """
+        return self.__content_hint
+
+    @contentHint.setter
+    def contentHint(self, value: str) -> None:
+        # Invalid values are ignored, not rejected (W3C mst-content-hint section 3).
+        if value in CONTENT_HINTS.get(self.kind, []):
+            self.__content_hint = value
 
     @property
     def id(self) -> str:

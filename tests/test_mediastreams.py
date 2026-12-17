@@ -58,10 +58,38 @@ class MediaStreamTrackTest(TestCase):
         self.assertEqual(track.kind, "audio")
         self.assertEqual(len(track.id), 36)
 
+    def test_audio_content_hint(self) -> None:
+        track = AudioStreamTrack()
+        self.assertEqual(track.contentHint, "")
+
+        for value in ["speech", "speech-recognition", "music", ""]:
+            track.contentHint = value
+            self.assertEqual(track.contentHint, value)
+
+        # Invalid values, including video ones, are ignored.
+        track.contentHint = "music"
+        for value in ["bogus", "motion"]:
+            track.contentHint = value
+            self.assertEqual(track.contentHint, "music")
+
     def test_video(self) -> None:
         track = VideoStreamTrack()
         self.assertEqual(track.kind, "video")
         self.assertEqual(len(track.id), 36)
+
+    def test_video_content_hint(self) -> None:
+        track = VideoStreamTrack()
+        self.assertEqual(track.contentHint, "")
+
+        for value in ["motion", "detail", "text", ""]:
+            track.contentHint = value
+            self.assertEqual(track.contentHint, value)
+
+        # Invalid values, including audio ones, are ignored.
+        track.contentHint = "text"
+        for value in ["bogus", "music"]:
+            track.contentHint = value
+            self.assertEqual(track.contentHint, "text")
 
     def test_native_video(self) -> None:
         track = VideoPacketStreamTrack()

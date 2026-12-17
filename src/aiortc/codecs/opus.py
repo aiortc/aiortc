@@ -30,7 +30,8 @@ class OpusDecoder(Decoder):
 
 
 class OpusEncoder(Encoder):
-    codec: AudioCodecContext
+    application: str
+    codec: Optional[AudioCodecContext]
     first_packet_pts: Optional[int]
     resampler: AudioResampler
 
@@ -43,6 +44,21 @@ class OpusEncoder(Encoder):
         assert isinstance(frame, AudioFrame)
         assert frame.format.name == "s16"
         assert frame.layout.name in ["mono", "stereo"]
+
+        # Speech processing distorts music (W3C mst-content-hint section 3.1).
+        application = "audio" if config.content_hint == "music" else "voip"
+
+        # Open the codec, or reopen it for a new application, keeping the
+        # resampler so that timestamps carry on.
+        if self.codec is None or application != self.application:
+            self.application = application
+            self.codec = CodecContext.create("libopus", "w")
+            self.codec.bit_rate = 96000
+            self.codec.format = "s16"
+            self.codec.layout = "stereo"
+            self.codec.options = {"application": application}
+            self.codec.sample_rate = SAMPLE_RATE
+            self.codec.time_base = TIME_BASE
 
         # Send frame through resampler and encoder.
         packets = []
@@ -66,13 +82,7 @@ class OpusEncoder(Encoder):
         return [bytes(packet)], timestamp
 
     def reset(self) -> None:
-        self.codec = CodecContext.create("libopus", "w")
-        self.codec.bit_rate = 96000
-        self.codec.format = "s16"
-        self.codec.layout = "stereo"
-        self.codec.options = {"application": "voip"}
-        self.codec.sample_rate = SAMPLE_RATE
-        self.codec.time_base = TIME_BASE
+        self.codec = None
 
         # Create our own resampler to control the frame size.
         self.resampler = AudioResampler(
