@@ -702,7 +702,8 @@ class RTCSctpTransport(EventEmitter):
         self._association_state = AssociationState.CLOSED
         self.__log_debug: Callable[..., None] = lambda *args: None
         self.__started = False
-        self.__transport_state = "new"
+        # Unlike other transports, there is no "new" state (W3C WebRTC section 6.1.2).
+        self.__transport_state = "connecting"
         self.__transport = transport
 
         self._loop = asyncio.get_event_loop()
@@ -835,7 +836,6 @@ class RTCSctpTransport(EventEmitter):
         """
         if not self.__started:
             self.__started = True
-            self._set_transport_state("connecting")
             self._remote_port = remotePort
             if remoteCaps is not None:
                 self._remote_max_message_size = remoteCaps.maxMessageSize
