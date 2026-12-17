@@ -761,6 +761,37 @@ class RTCPeerConnectionTest(TestCase):
         self.assertEqual(pc.remoteDescription.sdp.count("a=candidate:"), 2)
 
     @asynctest
+    async def test_addIceCandidate_closed(self) -> None:
+        pc = RTCPeerConnection()
+        pc.createDataChannel("test")
+        offer = await pc.createOffer()
+        await pc.setRemoteDescription(offer)
+        await pc.close()
+
+        candidate = RTCIceCandidate(
+            component=1,
+            foundation="0",
+            ip="192.168.99.7",
+            port=33543,
+            priority=2122252543,
+            protocol="UDP",
+            type="host",
+            sdpMLineIndex=0,
+        )
+        for value in [candidate, None]:
+            with self.subTest(candidate=value):
+                with self.assertRaises(InvalidStateError) as cm:
+                    await pc.addIceCandidate(value)
+                self.assertEqual(str(cm.exception), "RTCPeerConnection is closed")
+        self.assertNotIn("a=candidate:", pc.remoteDescription.sdp)
+        self.assertNotIn("a=end-of-candidates", pc.remoteDescription.sdp)
+
+        # The candidate is checked before the state.
+        candidate.sdpMLineIndex = None
+        with self.assertRaises(ValueError):
+            await pc.addIceCandidate(candidate)
+
+    @asynctest
     async def test_addIceCandidate_no_sdpMid_or_sdpMLineIndex(self) -> None:
         pc = RTCPeerConnection()
         with self.assertRaises(ValueError) as cm:
