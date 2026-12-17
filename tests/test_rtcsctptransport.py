@@ -984,6 +984,8 @@ class RTCSctpTransportTest(TestCase):
         async with client_and_server() as (client, server):
             client_states = track_states(client)
             server_states = track_states(server)
+            self.assertEqual(client.state, "connecting")
+            self.assertEqual(server.state, "connecting")
 
             await server.start(client.getCapabilities(), client.port)
             await client.start(server.getCapabilities(), server.port)
@@ -994,9 +996,9 @@ class RTCSctpTransportTest(TestCase):
             await server.stop()
             await asyncio.sleep(0.1)
             self.assertEqual(client.state, "closed")
-            self.assertEqual(client_states, ["connecting", "connected", "closed"])
+            self.assertEqual(client_states, ["connected", "closed"])
             self.assertEqual(server.state, "closed")
-            self.assertEqual(server_states, ["connecting", "connected", "closed"])
+            self.assertEqual(server_states, ["connected", "closed"])
 
     @asynctest
     async def test_connect_then_server_stops_with_data_channel(self) -> None:
