@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from aiortc import MediaStreamTrack
 from aiortc.codecs import HEADER_EXTENSIONS, PCMA_CODEC, PCMU_CODEC
+from aiortc.codecs.base import EncoderConfig
 from aiortc.codecs.h264 import FU_A_HEADER_SIZE
 from aiortc.exceptions import InvalidStateError
 from aiortc.mediastreams import VIDEO_TIME_BASE, AudioStreamTrack, VideoStreamTrack
@@ -409,29 +410,52 @@ class RTCRtpSenderTest(TestCase):
 
     @asynctest
     async def test_handle_rtcp_remb(self) -> None:
-        async with dummy_dtls_transport_pair() as (local_transport, _):
-            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
-            self.assertEqual(sender.kind, "video")
+        """
+        The bitrate estimated by the receiver is passed to the encoder, even one
+        created after the estimate arrived.
+        """
 
-            await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC]))
-
-            # receive RTCP feedback REMB
-            packet = RtcpPsfbPacket(
+        def remb(bitrate: int, ssrcs: list[int]) -> RtcpPsfbPacket:
+            return RtcpPsfbPacket(
                 fmt=RTCP_PSFB_APP,
                 ssrc=1234,
                 media_ssrc=0,
-                fci=pack_remb_fci(4160000, [sender._ssrc]),
+                fci=pack_remb_fci(bitrate, ssrcs),
             )
-            await sender._handle_rtcp_packet(packet)
 
-            # receive RTCP feedback REMB (malformed)
-            packet = RtcpPsfbPacket(
-                fmt=RTCP_PSFB_APP, ssrc=1234, media_ssrc=0, fci=b"JUNK"
-            )
-            await sender._handle_rtcp_packet(packet)
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            with patch(
+                "aiortc.rtcrtpsender.EncoderConfig", wraps=EncoderConfig
+            ) as mock_config:
 
-            # clean shutdown
-            await sender.stop()
+                async def wait_for_target_bitrate(bitrate: int) -> None:
+                    while not mock_config.call_args or (
+                        mock_config.call_args.kwargs["target_bitrate"] != bitrate
+                    ):
+                        await asyncio.sleep(0.01)
+
+                sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+
+                # Estimates for other streams and malformed ones are ignored.
+                await sender._handle_rtcp_packet(remb(600000, [sender._ssrc]))
+                await sender._handle_rtcp_packet(remb(900000, [5678]))
+                await sender._handle_rtcp_packet(
+                    RtcpPsfbPacket(
+                        fmt=RTCP_PSFB_APP, ssrc=1234, media_ssrc=0, fci=b"JUNK"
+                    )
+                )
+
+                await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC]))
+                await asyncio.wait_for(wait_for_target_bitrate(600000), 1)
+                self.assertEqual(
+                    mock_config.call_args_list[0].kwargs["target_bitrate"], 600000
+                )
+
+                # A new estimate applies to the next frames.
+                await sender._handle_rtcp_packet(remb(1200000, [sender._ssrc]))
+                await asyncio.wait_for(wait_for_target_bitrate(1200000), 1)
+
+                await sender.stop()
 
     @asynctest
     async def test_handle_rtcp_rr(self) -> None:

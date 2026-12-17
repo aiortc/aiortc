@@ -13,7 +13,7 @@ from av.frame import Frame
 
 from . import clock, rtp
 from .codecs import get_capabilities, get_encoder, is_rtx
-from .codecs.base import Encoder
+from .codecs.base import Encoder, EncoderConfig
 from .exceptions import InvalidStateError
 from .mediastreams import MediaStreamError, MediaStreamTrack
 from .rtcdtlstransport import RTCDtlsTransport
@@ -173,6 +173,8 @@ class RTCRtpSender:
         # stats IDs are scoped to this sender.
         self.__stats_id = str(id(self))
         self.__stopped = False
+        # The bitrate estimated by the receiver, which persists across encoders.
+        self.__target_bitrate: Optional[int] = None
         self.__transport = transport
 
         # RTCP sender reports and round-trip time.
@@ -425,8 +427,7 @@ class RTCRtpSender:
                     self.__log_debug(
                         "- receiver estimated maximum bitrate %d bps", bitrate
                     )
-                    if self.__encoder and hasattr(self.__encoder, "target_bitrate"):
-                        self.__encoder.target_bitrate = bitrate
+                    self.__target_bitrate = bitrate
             except ValueError:
                 pass
 
@@ -465,7 +466,10 @@ class RTCRtpSender:
         if self.__encoder is None:
             self.__encoder = get_encoder(codec)
 
-        max_payload_size = self.transport._max_rtp_length - self.__rtp_overhead
+        config = EncoderConfig(
+            max_payload_size=self.transport._max_rtp_length - self.__rtp_overhead,
+            target_bitrate=self.__target_bitrate,
+        )
 
         if isinstance(data, Frame):
             # Encode the frame.
@@ -479,15 +483,13 @@ class RTCRtpSender:
                 functools.partial(
                     self.__encoder.encode,
                     data,
+                    config=config,
                     force_keyframe=force_keyframe,
-                    max_payload_size=max_payload_size,
                 ),
             )
         else:
             # Pack the pre-encoded data.
-            payloads, timestamp = self.__encoder.pack(
-                data, max_payload_size=max_payload_size
-            )
+            payloads, timestamp = self.__encoder.pack(data, config=config)
 
         # If the encoder did not return any payloads, return `None`.
         # This may be due to a delay caused by resampling.

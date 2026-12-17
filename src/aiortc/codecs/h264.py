@@ -12,7 +12,7 @@ from av.video.codeccontext import VideoCodecContext
 
 from ..jitterbuffer import JitterFrame
 from ..mediastreams import VIDEO_TIME_BASE, convert_timebase
-from .base import Decoder, Encoder
+from .base import Decoder, Encoder, EncoderConfig
 
 DEFAULT_BITRATE = 1000000  # 1 Mbps
 MIN_BITRATE = 500000  # 500 kbps
@@ -31,6 +31,15 @@ STAP_A_HEADER_SIZE = NAL_HEADER_SIZE + LENGTH_FIELD_SIZE
 
 DESCRIPTOR_T = TypeVar("DESCRIPTOR_T", bound="H264PayloadDescriptor")
 T = TypeVar("T")
+
+
+def clamp_bitrate(bitrate: Optional[int]) -> int:
+    """
+    Return the bitrate to encode at, given the target bitrate if any.
+    """
+    if bitrate is None:
+        return DEFAULT_BITRATE
+    return max(MIN_BITRATE, min(bitrate, MAX_BITRATE))
 
 
 def pairwise(iterable: Sequence[T]) -> Iterator[tuple[T, T]]:
@@ -117,7 +126,6 @@ class H264Encoder(Encoder):
         self.buffer_data = b""
         self.buffer_pts: Optional[int] = None
         self.codec: Optional[VideoCodecContext] = None
-        self.__target_bitrate = DEFAULT_BITRATE
 
     @staticmethod
     def _packetize_fu_a(data: bytes, *, max_payload_size: int) -> list[bytes]:
@@ -245,14 +253,13 @@ class H264Encoder(Encoder):
         return packetized_packages
 
     def _encode_frame(
-        self, frame: av.VideoFrame, force_keyframe: bool
+        self, frame: av.VideoFrame, *, force_keyframe: bool, target_bitrate: int
     ) -> Iterator[bytes]:
         if self.codec and (
             frame.width != self.codec.width
             or frame.height != self.codec.height
             # We only adjust bitrate if it changes by over 10%.
-            or abs(self.target_bitrate - self.codec.bit_rate) / self.codec.bit_rate
-            > 0.1
+            or abs(target_bitrate - self.codec.bit_rate) / self.codec.bit_rate > 0.1
         ):
             self.reset()
 
@@ -267,7 +274,7 @@ class H264Encoder(Encoder):
             self.codec = av.CodecContext.create("libx264", "w")
             self.codec.width = frame.width
             self.codec.height = frame.height
-            self.codec.bit_rate = self.target_bitrate
+            self.codec.bit_rate = target_bitrate
             self.codec.pix_fmt = "yuv420p"
             self.codec.framerate = fractions.Fraction(MAX_FRAME_RATE, 1)
             self.codec.time_base = fractions.Fraction(1, MAX_FRAME_RATE)
@@ -285,35 +292,29 @@ class H264Encoder(Encoder):
             yield from self._split_bitstream(data_to_send)
 
     def encode(
-        self, frame: Frame, *, force_keyframe: bool = False, max_payload_size: int
+        self, frame: Frame, *, config: EncoderConfig, force_keyframe: bool = False
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, av.VideoFrame)
-        packages = self._encode_frame(frame, force_keyframe)
+        packages = self._encode_frame(
+            frame,
+            force_keyframe=force_keyframe,
+            target_bitrate=clamp_bitrate(config.target_bitrate),
+        )
         timestamp = convert_timebase(frame.pts, frame.time_base, VIDEO_TIME_BASE)
-        return self._packetize(packages, max_payload_size=max_payload_size), timestamp
+        payloads = self._packetize(packages, max_payload_size=config.max_payload_size)
+        return payloads, timestamp
 
-    def pack(self, packet: Packet, *, max_payload_size: int) -> tuple[list[bytes], int]:
+    def pack(self, packet: Packet, *, config: EncoderConfig) -> tuple[list[bytes], int]:
         assert isinstance(packet, av.Packet)
         packages = self._split_bitstream(bytes(packet))
         timestamp = convert_timebase(packet.pts, packet.time_base, VIDEO_TIME_BASE)
-        return self._packetize(packages, max_payload_size=max_payload_size), timestamp
+        payloads = self._packetize(packages, max_payload_size=config.max_payload_size)
+        return payloads, timestamp
 
     def reset(self) -> None:
         self.buffer_data = b""
         self.buffer_pts = None
         self.codec = None
-
-    @property
-    def target_bitrate(self) -> int:
-        """
-        Target bitrate in bits per second.
-        """
-        return self.__target_bitrate
-
-    @target_bitrate.setter
-    def target_bitrate(self, bitrate: int) -> None:
-        bitrate = max(MIN_BITRATE, min(bitrate, MAX_BITRATE))
-        self.__target_bitrate = bitrate
 
 
 def h264_depayload(payload: bytes) -> bytes:

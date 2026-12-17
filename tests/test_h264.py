@@ -5,6 +5,7 @@ from unittest import TestCase
 
 import av
 from aiortc.codecs import get_decoder, get_encoder
+from aiortc.codecs.base import EncoderConfig
 from aiortc.codecs.h264 import (
     H264Decoder,
     H264Encoder,
@@ -15,7 +16,7 @@ from aiortc.codecs.h264 import (
 from aiortc.jitterbuffer import JitterFrame
 from aiortc.rtcrtpparameters import RTCRtpCodecParameters
 
-from .codecs import MAX_PAYLOAD_SIZE, CodecTestCase
+from .codecs import ENCODER_CONFIG, MAX_PAYLOAD_SIZE, CodecTestCase
 from .utils import load
 
 H264_CODEC = RTCRtpCodecParameters(
@@ -101,7 +102,7 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        packages, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+        packages, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
         self.assertGreaterEqual(len(packages), 1)
         self.assertEqual(timestamp, 0)
 
@@ -110,20 +111,20 @@ class H264Test(CodecTestCase):
 
         # first keyframe
         frame = self.create_video_frame(width=1280, height=720, pts=0)
-        payloads, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+        payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
         self.assertGreaterEqual(len(payloads), 3)
         self.assertEqual(timestamp, 0)
 
         # delta frame
         frame = self.create_video_frame(width=1280, height=720, pts=3000)
-        payloads, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+        payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
         self.assertGreaterEqual(len(payloads), 1)
         self.assertEqual(timestamp, 3000)
 
         # force keyframe
         frame = self.create_video_frame(width=1280, height=720, pts=6000)
         payloads, timestamp = encoder.encode(
-            frame, force_keyframe=True, max_payload_size=MAX_PAYLOAD_SIZE
+            frame, config=ENCODER_CONFIG, force_keyframe=True
         )
         self.assertGreaterEqual(len(payloads), 3)
         self.assertEqual(timestamp, 6000)
@@ -132,7 +133,7 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         packet = self.create_packet(payload=bytes([0, 0, 1, 0]), pts=1)
-        payloads, timestamp = encoder.pack(packet, max_payload_size=MAX_PAYLOAD_SIZE)
+        payloads, timestamp = encoder.pack(packet, config=ENCODER_CONFIG)
         self.assertEqual(payloads, [b"\x00"])
         self.assertEqual(timestamp, 90)
 
@@ -140,36 +141,41 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+        encoder.encode(frame, config=ENCODER_CONFIG)
         frame = self.create_video_frame(width=640, height=480, pts=3000)
-        encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+        encoder.encode(frame, config=ENCODER_CONFIG)
 
         # After a reset, a new source can restart its timestamps.
         encoder.reset()
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        payloads, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+        payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
         self.assertGreaterEqual(len(payloads), 1)
         self.assertEqual(timestamp, 0)
 
     def test_encoder_target_bitrate(self) -> None:
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
-        self.assertEqual(encoder.target_bitrate, 1000000)
 
-        frame = self.create_video_frame(width=640, height=480, pts=0)
-        packages, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
-        self.assertGreaterEqual(len(packages), 1)
-        self.assertTrue(len(packages[0]) < MAX_PAYLOAD_SIZE)
-        self.assertEqual(timestamp, 0)
-
-        # change target bitrate
-        encoder.target_bitrate = 1200000
-        self.assertEqual(encoder.target_bitrate, 1200000)
-
-        frame = self.create_video_frame(width=640, height=480, pts=3000)
-        packages, timestamp = encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
-        self.assertGreaterEqual(len(packages), 1)
-        self.assertTrue(len(packages[0]) < MAX_PAYLOAD_SIZE)
-        self.assertEqual(timestamp, 3000)
+        # The codec is opened with the default bitrate, then with each target
+        # bitrate within limits, unless it changes by 10% or less.
+        pts = 0
+        for target_bitrate, bit_rate in [
+            (None, 1000000),
+            (1200000, 1200000),
+            (1300000, 1200000),
+            (100000, 500000),
+            (5000000, 3000000),
+        ]:
+            with self.subTest(target_bitrate=target_bitrate):
+                config = EncoderConfig(
+                    max_payload_size=MAX_PAYLOAD_SIZE, target_bitrate=target_bitrate
+                )
+                frame = self.create_video_frame(width=640, height=480, pts=pts)
+                packages, timestamp = encoder.encode(frame, config=config)
+                self.assertGreaterEqual(len(packages), 1)
+                self.assertEqual(timestamp, pts)
+                assert encoder.codec is not None
+                self.assertEqual(encoder.codec.bit_rate, bit_rate)
+            pts += 3000
 
     def test_roundtrip_1280_720(self) -> None:
         self.roundtrip_video(H264_CODEC, 1280, 720)
@@ -310,9 +316,7 @@ class H264Test(CodecTestCase):
         encoder = get_encoder(H264_CODEC)
         for pts, keyframe in [(0, True), (3000, False)]:
             frame = self.create_video_frame(width=640, height=480, pts=pts)
-            payloads, timestamp = encoder.encode(
-                frame, max_payload_size=MAX_PAYLOAD_SIZE
-            )
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             data = b"".join(h264_depayload(p) for p in payloads)
             self.assertEqual(h264_is_keyframe(data), keyframe)
 
@@ -320,7 +324,9 @@ class H264Test(CodecTestCase):
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 
         frame = self.create_video_frame(width=640, height=480, pts=0)
-        packages = list(encoder._encode_frame(frame, False))
+        packages = list(
+            encoder._encode_frame(frame, force_keyframe=False, target_bitrate=1000000)
+        )
 
         self.assertGreaterEqual(len(packages), 3)
         # first frame must have at least
@@ -333,10 +339,14 @@ class H264Test(CodecTestCase):
         )
 
         frame = self.create_video_frame(width=640, height=480, pts=3000)
-        packages = list(encoder._encode_frame(frame, False))
+        packages = list(
+            encoder._encode_frame(frame, force_keyframe=False, target_bitrate=1000000)
+        )
         self.assertGreaterEqual(len(packages), 1)
 
         # change resolution
         frame = self.create_video_frame(width=320, height=240, pts=6000)
-        packages = list(encoder._encode_frame(frame, False))
+        packages = list(
+            encoder._encode_frame(frame, force_keyframe=False, target_bitrate=1000000)
+        )
         self.assertGreaterEqual(len(packages), 1)
