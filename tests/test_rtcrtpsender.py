@@ -288,6 +288,32 @@ class RTCRtpSenderTest(TestCase):
             await local_transport.stop()
 
     @asynctest
+    async def test_content_hint(self) -> None:
+        """
+        The track's content hint is passed to the encoder, as soon as it changes.
+        """
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            with patch(
+                "aiortc.rtcrtpsender.EncoderConfig", wraps=EncoderConfig
+            ) as mock_config:
+
+                async def wait_for_content_hint(content_hint: str) -> None:
+                    while not mock_config.call_args or (
+                        mock_config.call_args.kwargs["content_hint"] != content_hint
+                    ):
+                        await asyncio.sleep(0.01)
+
+                track = AudioStreamTrack()
+                sender = RTCRtpSender(track, local_transport)
+                await sender.send(RTCRtpSendParameters(codecs=[OPUS_CODEC]))
+                await asyncio.wait_for(wait_for_content_hint(""), 1)
+
+                track.contentHint = "music"
+                await asyncio.wait_for(wait_for_content_hint("music"), 1)
+
+                await sender.stop()
+
+    @asynctest
     async def test_handle_rtcp_nack(self) -> None:
         async with dummy_dtls_transport_pair() as (local_transport, _):
             sender = RTCRtpSender(VideoStreamTrack(), local_transport)

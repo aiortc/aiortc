@@ -467,6 +467,7 @@ class RTCRtpSender:
             self.__encoder = get_encoder(codec)
 
         config = EncoderConfig(
+            content_hint=track.contentHint,
             max_payload_size=self.transport._max_rtp_length - self.__rtp_overhead,
             target_bitrate=self.__target_bitrate,
         )
