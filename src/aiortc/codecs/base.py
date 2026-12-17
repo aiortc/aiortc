@@ -1,4 +1,6 @@
 from abc import ABCMeta, abstractmethod
+from dataclasses import dataclass
+from typing import Optional
 
 from av.frame import Frame
 from av.packet import Packet
@@ -12,21 +14,35 @@ class Decoder(metaclass=ABCMeta):
         pass  # pragma: no cover
 
 
+@dataclass(frozen=True)
+class EncoderConfig:
+    """
+    The settings an encoder applies to the frames it encodes, which can change
+    from one frame to the next.
+    """
+
+    max_payload_size: int
+    "The maximum size of an RTP payload, in bytes."
+
+    target_bitrate: Optional[int] = None
+    "The target bitrate in bits per second, or `None` for the codec's default."
+
+
 class Encoder(metaclass=ABCMeta):
     @abstractmethod
     def encode(
-        self, frame: Frame, *, force_keyframe: bool = False, max_payload_size: int
+        self, frame: Frame, *, config: EncoderConfig, force_keyframe: bool = False
     ) -> tuple[list[bytes], int]:
         """
         Encode a frame into RTP payloads.
 
-        Video payloads are at most `max_payload_size` bytes. Audio encoders
-        ignore this limit, as their payloads are small.
+        Video payloads are at most `config.max_payload_size` bytes. Audio
+        encoders ignore this limit, as their payloads are small.
         """
         pass  # pragma: no cover
 
     @abstractmethod
-    def pack(self, packet: Packet, *, max_payload_size: int) -> tuple[list[bytes], int]:
+    def pack(self, packet: Packet, *, config: EncoderConfig) -> tuple[list[bytes], int]:
         """
         Split a pre-encoded packet into RTP payloads, with the same limit as
         :meth:`encode`.

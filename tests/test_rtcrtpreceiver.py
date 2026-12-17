@@ -50,7 +50,7 @@ from aiortc.stats import (
 from aiortc.utils import uint16_add
 from av.frame import Frame
 
-from .codecs import MAX_PAYLOAD_SIZE, CodecTestCase
+from .codecs import ENCODER_CONFIG, CodecTestCase
 from .utils import (
     ClosedDtlsTransport,
     asynctest,
@@ -136,7 +136,7 @@ def encode_rtp_packets(
     packets = []
     for i, frame in enumerate(frames):
         payloads, timestamp = encoder.encode(
-            frame, force_keyframe=i in keyframes, max_payload_size=MAX_PAYLOAD_SIZE
+            frame, config=ENCODER_CONFIG, force_keyframe=i in keyframes
         )
         self.assertEqual(len(payloads), 1)
         packet = RtpPacket(

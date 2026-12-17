@@ -3,7 +3,7 @@ from aiortc.codecs.opus import OpusDecoder, OpusEncoder
 from aiortc.jitterbuffer import JitterFrame
 from aiortc.rtcrtpparameters import RTCRtpCodecParameters
 
-from .codecs import MAX_PAYLOAD_SIZE, CodecTestCase
+from .codecs import ENCODER_CONFIG, CodecTestCase
 
 OPUS_CODEC = RTCRtpCodecParameters(
     mimeType="audio/opus", clockRate=48000, channels=2, payloadType=100
@@ -33,7 +33,7 @@ class OpusTest(CodecTestCase):
         self.assertIsInstance(encoder, OpusEncoder)
 
         output = [
-            encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+            encoder.encode(frame, config=ENCODER_CONFIG)
             for frame in self.create_audio_frames(
                 layout="mono", sample_rate=8000, count=3
             )
@@ -52,7 +52,7 @@ class OpusTest(CodecTestCase):
         self.assertIsInstance(encoder, OpusEncoder)
 
         output = [
-            encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+            encoder.encode(frame, config=ENCODER_CONFIG)
             for frame in self.create_audio_frames(
                 layout="stereo", sample_rate=8000, count=3
             )
@@ -73,16 +73,12 @@ class OpusTest(CodecTestCase):
         frames = self.create_audio_frames(layout="stereo", sample_rate=48000, count=2)
 
         # first frame
-        payloads, timestamp = encoder.encode(
-            frames[0], max_payload_size=MAX_PAYLOAD_SIZE
-        )
+        payloads, timestamp = encoder.encode(frames[0], config=ENCODER_CONFIG)
         self.assertEqual(payloads, [OPUS_PAYLOAD])
         self.assertEqual(timestamp, 0)
 
         # second frame
-        payloads, timestamp = encoder.encode(
-            frames[1], max_payload_size=MAX_PAYLOAD_SIZE
-        )
+        payloads, timestamp = encoder.encode(frames[1], config=ENCODER_CONFIG)
         self.assertEqual(timestamp, 960)
 
     def test_encoder_pack(self) -> None:
@@ -90,7 +86,7 @@ class OpusTest(CodecTestCase):
         self.assertTrue(isinstance(encoder, OpusEncoder))
 
         packet = self.create_packet(payload=OPUS_PAYLOAD, pts=1)
-        payloads, timestamp = encoder.pack(packet, max_payload_size=MAX_PAYLOAD_SIZE)
+        payloads, timestamp = encoder.pack(packet, config=ENCODER_CONFIG)
         self.assertEqual(payloads, [OPUS_PAYLOAD])
         self.assertEqual(timestamp, 48)
 
@@ -101,12 +97,12 @@ class OpusTest(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="stereo", sample_rate=48000, count=2
         ):
-            encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+            encoder.encode(frame, config=ENCODER_CONFIG)
 
         # After a reset, frames in another format are encoded from scratch.
         encoder.reset()
         output = [
-            encoder.encode(frame, max_payload_size=MAX_PAYLOAD_SIZE)
+            encoder.encode(frame, config=ENCODER_CONFIG)
             for frame in self.create_audio_frames(
                 layout="mono", sample_rate=8000, count=3
             )

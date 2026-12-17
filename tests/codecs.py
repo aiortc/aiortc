@@ -2,6 +2,7 @@ import fractions
 from typing import Optional
 
 from aiortc.codecs import depayload, get_decoder, get_encoder
+from aiortc.codecs.base import EncoderConfig
 from aiortc.jitterbuffer import JitterFrame
 from aiortc.mediastreams import AUDIO_PTIME, VIDEO_TIME_BASE
 from aiortc.rtcrtpparameters import RTCRtpCodecParameters
@@ -13,6 +14,7 @@ from .utils import TestCase
 
 # The payload limit to test encoders with, senders determine the actual limit.
 MAX_PAYLOAD_SIZE = 1200
+ENCODER_CONFIG = EncoderConfig(max_payload_size=MAX_PAYLOAD_SIZE)
 
 
 class CodecTestCase(TestCase):
@@ -138,9 +140,7 @@ class CodecTestCase(TestCase):
         )
         for i, frame in enumerate(input_frames):
             # encode
-            packages, timestamp = encoder.encode(
-                frame, max_payload_size=MAX_PAYLOAD_SIZE
-            )
+            packages, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(timestamp, i * codec.clockRate * AUDIO_PTIME)
 
             if i not in drop:
@@ -178,9 +178,7 @@ class CodecTestCase(TestCase):
         )
         for i, frame in enumerate(input_frames):
             # encode
-            packages, timestamp = encoder.encode(
-                frame, max_payload_size=MAX_PAYLOAD_SIZE
-            )
+            packages, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
 
             # depacketize
             data = b""

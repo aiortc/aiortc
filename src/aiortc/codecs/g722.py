@@ -8,7 +8,7 @@ from av.packet import Packet
 
 from ..jitterbuffer import JitterFrame
 from ..mediastreams import convert_timebase
-from .base import Decoder, Encoder
+from .base import Decoder, Encoder, EncoderConfig
 
 SAMPLE_RATE = 16000
 SAMPLE_WIDTH = 2
@@ -43,7 +43,7 @@ class G722Encoder(Encoder):
         self.reset()
 
     def encode(
-        self, frame: Frame, *, force_keyframe: bool = False, max_payload_size: int
+        self, frame: Frame, *, config: EncoderConfig, force_keyframe: bool = False
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, AudioFrame)
         assert frame.format.name == "s16"
@@ -64,7 +64,7 @@ class G722Encoder(Encoder):
             # No packets were returned due to buffering.
             return [], None
 
-    def pack(self, packet: Packet, *, max_payload_size: int) -> tuple[list[bytes], int]:
+    def pack(self, packet: Packet, *, config: EncoderConfig) -> tuple[list[bytes], int]:
         timestamp = convert_timebase(packet.pts, packet.time_base, CLOCK_BASE)
         return [bytes(packet)], timestamp
 
