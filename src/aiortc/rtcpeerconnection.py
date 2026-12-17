@@ -536,6 +536,8 @@ class RTCPeerConnection(EventEmitter):
 
         :param candidate: The new remote candidate or `None` to signal
                             end-of-candidates.
+        :raises InvalidStateError: If the connection is closed.
+        :raises ValueError: If the candidate has neither `sdpMid` nor `sdpMLineIndex`.
         """
         if (
             candidate is not None
@@ -543,6 +545,9 @@ class RTCPeerConnection(EventEmitter):
             and candidate.sdpMLineIndex is None
         ):
             raise ValueError("Candidate must have either sdpMid or sdpMLineIndex")
+
+        # Check the state is valid (W3C WebRTC section 4.4.1.2).
+        self.__assertNotClosed()
 
         for transceiver in self.__transceivers:
             if (
