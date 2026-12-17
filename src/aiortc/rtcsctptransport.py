@@ -150,6 +150,17 @@ def tsn_plus_one(a: int) -> int:
     return (a + 1) % SCTP_TSN_MODULO
 
 
+class AssociationState(enum.Enum):
+    CLOSED = 1
+    COOKIE_WAIT = 2
+    COOKIE_ECHOED = 3
+    ESTABLISHED = 4
+    SHUTDOWN_PENDING = 5
+    SHUTDOWN_SENT = 6
+    SHUTDOWN_RECEIVED = 7
+    SHUTDOWN_ACK_SENT = 8
+
+
 class Chunk:
     type = -1
 
@@ -688,10 +699,10 @@ class RTCSctpTransport(EventEmitter):
             raise InvalidStateError
 
         super().__init__()
-        self._association_state = self.State.CLOSED
+        self._association_state = AssociationState.CLOSED
         self.__log_debug: Callable[..., None] = lambda *args: None
         self.__started = False
-        self.__state = "new"
+        self.__transport_state = "new"
         self.__transport = transport
 
         self._loop = asyncio.get_event_loop()
@@ -795,7 +806,7 @@ class RTCSctpTransport(EventEmitter):
         """
         The current state of the SCTP transport.
         """
-        return self.__state
+        return self.__transport_state
 
     @property
     def transport(self) -> RTCDtlsTransport:
@@ -851,10 +862,10 @@ class RTCSctpTransport(EventEmitter):
         """
         Stop the transport.
         """
-        if self._association_state != self.State.CLOSED:
+        if self._association_state != AssociationState.CLOSED:
             await self._abort()
         self.__transport._unregister_data_receiver(self)
-        self._set_state(self.State.CLOSED)
+        self._set_association_state(AssociationState.CLOSED)
 
     async def _abort(self) -> None:
         """
@@ -899,7 +910,7 @@ class RTCSctpTransport(EventEmitter):
 
         # start T1 timer and enter COOKIE-WAIT state
         self._t1_start(chunk)
-        self._set_state(self.State.COOKIE_WAIT)
+        self._set_association_state(AssociationState.COOKIE_WAIT)
 
     def _flight_size_decrease(self, chunk: DataChunk) -> None:
         """
@@ -993,7 +1004,7 @@ class RTCSctpTransport(EventEmitter):
 
             # Once the association is closed, the remaining chunks are discarded
             # and no SACK is sent.
-            if self._association_state == self.State.CLOSED:
+            if self._association_state == AssociationState.CLOSED:
                 return
 
         # send SACK if needed
@@ -1006,7 +1017,7 @@ class RTCSctpTransport(EventEmitter):
         """
         # An SCTP association requires an established DTLS connection
         # (W3C WebRTC section 6.1.2).
-        self._set_state(self.State.CLOSED)
+        self._set_association_state(AssociationState.CLOSED)
 
     def _maybe_abandon(self, chunk: DataChunk) -> bool:
         """
@@ -1090,9 +1101,9 @@ class RTCSctpTransport(EventEmitter):
         if isinstance(
             chunk, (DataChunk, ForwardTsnChunk)
         ) and self._association_state not in (
-            self.State.ESTABLISHED,
-            self.State.SHUTDOWN_PENDING,
-            self.State.SHUTDOWN_SENT,
+            AssociationState.ESTABLISHED,
+            AssociationState.SHUTDOWN_PENDING,
+            AssociationState.SHUTDOWN_SENT,
         ):
             self.__log_debug(
                 "x %s discarded in state %s", chunk, self._association_state
@@ -1112,29 +1123,29 @@ class RTCSctpTransport(EventEmitter):
             await self._send_chunk(heartbeat_ack)
         elif isinstance(chunk, AbortChunk):
             self.__log_debug("x Association was aborted by remote party")
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
         elif isinstance(chunk, ShutdownChunk) and self._association_state in (
-            self.State.ESTABLISHED,
-            self.State.SHUTDOWN_PENDING,
-            self.State.SHUTDOWN_RECEIVED,
-            self.State.SHUTDOWN_SENT,
-            self.State.SHUTDOWN_ACK_SENT,
+            AssociationState.ESTABLISHED,
+            AssociationState.SHUTDOWN_PENDING,
+            AssociationState.SHUTDOWN_RECEIVED,
+            AssociationState.SHUTDOWN_SENT,
+            AssociationState.SHUTDOWN_ACK_SENT,
         ):
             self._t2_cancel()
-            self._set_state(self.State.SHUTDOWN_RECEIVED)
+            self._set_association_state(AssociationState.SHUTDOWN_RECEIVED)
             shutdown_ack = ShutdownAckChunk()
             await self._send_chunk(shutdown_ack)
             self._t2_start(shutdown_ack)
-            self._set_state(self.State.SHUTDOWN_ACK_SENT)
+            self._set_association_state(AssociationState.SHUTDOWN_ACK_SENT)
         elif (
             isinstance(chunk, ShutdownCompleteChunk)
-            and self._association_state == self.State.SHUTDOWN_ACK_SENT
+            and self._association_state == AssociationState.SHUTDOWN_ACK_SENT
         ):
             self._t2_cancel()
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
         elif (
             isinstance(chunk, ReconfigChunk)
-            and self._association_state == self.State.ESTABLISHED
+            and self._association_state == AssociationState.ESTABLISHED
         ):
             for param in chunk.params:
                 cls = RECONFIG_PARAM_TYPES.get(param[0])
@@ -1148,17 +1159,17 @@ class RTCSctpTransport(EventEmitter):
 
         elif (
             isinstance(chunk, InitChunk)
-            and self._association_state == self.State.SHUTDOWN_ACK_SENT
+            and self._association_state == AssociationState.SHUTDOWN_ACK_SENT
         ):
             # The INIT is discarded and the SHUTDOWN ACK sent again
             # (RFC 9260 section 9.2).
             self.__log_debug("x INIT chunk discarded during shutdown")
             await self._send_chunk(ShutdownAckChunk())
         elif isinstance(chunk, InitChunk) and self._association_state in (
-            self.State.ESTABLISHED,
-            self.State.SHUTDOWN_PENDING,
-            self.State.SHUTDOWN_RECEIVED,
-            self.State.SHUTDOWN_SENT,
+            AssociationState.ESTABLISHED,
+            AssociationState.SHUTDOWN_PENDING,
+            AssociationState.SHUTDOWN_RECEIVED,
+            AssociationState.SHUTDOWN_SENT,
         ):
             # An unexpected INIT is answered with a new tag but does not change
             # the association, which is never restarted (RFC 9260 section 5.2.2).
@@ -1215,15 +1226,15 @@ class RTCSctpTransport(EventEmitter):
             # A duplicate COOKIE ECHO does not take a shutting down association
             # back to ESTABLISHED (RFC 9260 section 5.2.4).
             if self._association_state in (
-                self.State.CLOSED,
-                self.State.COOKIE_WAIT,
-                self.State.COOKIE_ECHOED,
+                AssociationState.CLOSED,
+                AssociationState.COOKIE_WAIT,
+                AssociationState.COOKIE_ECHOED,
             ):
-                self._set_state(self.State.ESTABLISHED)
+                self._set_association_state(AssociationState.ESTABLISHED)
 
         elif (
             isinstance(chunk, InitAckChunk)
-            and self._association_state == self.State.COOKIE_WAIT
+            and self._association_state == AssociationState.COOKIE_WAIT
         ):
             # cancel T1 timer and process chunk
             self._t1_cancel()
@@ -1254,20 +1265,20 @@ class RTCSctpTransport(EventEmitter):
 
             # start T1 timer and enter COOKIE-ECHOED state
             self._t1_start(echo)
-            self._set_state(self.State.COOKIE_ECHOED)
+            self._set_association_state(AssociationState.COOKIE_ECHOED)
         elif (
             isinstance(chunk, CookieAckChunk)
-            and self._association_state == self.State.COOKIE_ECHOED
+            and self._association_state == AssociationState.COOKIE_ECHOED
         ):
             # cancel T1 timer and enter ESTABLISHED state
             self._t1_cancel()
-            self._set_state(self.State.ESTABLISHED)
+            self._set_association_state(AssociationState.ESTABLISHED)
         elif isinstance(chunk, ErrorChunk) and self._association_state in [
-            self.State.COOKIE_WAIT,
-            self.State.COOKIE_ECHOED,
+            AssociationState.COOKIE_WAIT,
+            AssociationState.COOKIE_ECHOED,
         ]:
             self._t1_cancel()
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
             self.__log_debug("x Could not establish association")
             return
         else:
@@ -1390,7 +1401,7 @@ class RTCSctpTransport(EventEmitter):
         ):
             self.__log_debug("x SACK chunk acknowledges TSN %d", highest_acked_tsn)
             await self._abort()
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
             return
 
         received_time = time.monotonic()
@@ -1715,7 +1726,7 @@ class RTCSctpTransport(EventEmitter):
         self._sack_duplicates.clear()
         self._sack_needed = False
 
-    def _set_state(self, state: "RTCSctpTransport.State") -> None:
+    def _set_association_state(self, state: AssociationState) -> None:
         """
         Transition the SCTP association to a new state.
         """
@@ -1723,7 +1734,7 @@ class RTCSctpTransport(EventEmitter):
             self.__log_debug("- %s -> %s", self._association_state, state)
             self._association_state = state
 
-        if state == self.State.ESTABLISHED:
+        if state == AssociationState.ESTABLISHED:
             self._set_transport_state("connected")
             for channel in list(self._data_channels.values()):
                 # A data channel which is already closing must not become open
@@ -1731,9 +1742,9 @@ class RTCSctpTransport(EventEmitter):
                 if channel.negotiated and channel.readyState == "connecting":
                     channel._setReadyState("open")
             asyncio.ensure_future(self._data_channel_flush())
-        elif state == self.State.SHUTDOWN_RECEIVED:
+        elif state == AssociationState.SHUTDOWN_RECEIVED:
             self._set_transport_state("closed")
-        elif state == self.State.CLOSED:
+        elif state == AssociationState.CLOSED:
             self._reconfig_timer_cancel()
             self._t1_cancel()
             self._t2_cancel()
@@ -1757,8 +1768,8 @@ class RTCSctpTransport(EventEmitter):
             self.remove_all_listeners()
 
     def _set_transport_state(self, state: str) -> None:
-        if state != self.__state:
-            self.__state = state
+        if state != self.__transport_state:
+            self.__transport_state = state
             self.emit("statechange")
 
     # timers
@@ -1782,7 +1793,7 @@ class RTCSctpTransport(EventEmitter):
         self.__log_debug("x RECONFIG expired %d", self._reconfig_failures)
 
         if self._reconfig_failures > SCTP_MAX_ASSOCIATION_RETRANS:
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
         else:
             asyncio.ensure_future(self._send_reconfig_param(self._reconfig_request))
 
@@ -1815,7 +1826,7 @@ class RTCSctpTransport(EventEmitter):
             "x T1(%s) expired %d", chunk_type(self._t1_chunk), self._t1_failures
         )
         if self._t1_failures > SCTP_MAX_INIT_RETRANS:
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
         else:
             asyncio.ensure_future(self._send_chunk(self._t1_chunk))
             self._t1_handle = self._loop.call_later(self._rto, self._t1_expired)
@@ -1841,7 +1852,7 @@ class RTCSctpTransport(EventEmitter):
             "x T2(%s) expired %d", chunk_type(self._t2_chunk), self._t2_failures
         )
         if self._t2_failures > SCTP_MAX_ASSOCIATION_RETRANS:
-            self._set_state(self.State.CLOSED)
+            self._set_association_state(AssociationState.CLOSED)
         else:
             asyncio.ensure_future(self._send_chunk(self._t2_chunk))
             self._t2_handle = self._loop.call_later(self._rto, self._t2_expired)
@@ -1947,7 +1958,7 @@ class RTCSctpTransport(EventEmitter):
 
     async def _transmit_reconfig(self) -> None:
         if (
-            self._association_state == self.State.ESTABLISHED
+            self._association_state == AssociationState.ESTABLISHED
             and self._reconfig_queue
             and not self._reconfig_request
         ):
@@ -2034,7 +2045,7 @@ class RTCSctpTransport(EventEmitter):
             # A data channel without a stream identifier has not been announced
             # to the peer yet, so it closes at once.
             if (
-                self._association_state == self.State.ESTABLISHED
+                self._association_state == AssociationState.ESTABLISHED
                 and channel.id is not None
             ):
                 # queue a stream reset
@@ -2068,7 +2079,7 @@ class RTCSctpTransport(EventEmitter):
         whether we are a client or a server to correctly assign an odd/even ID
         to the data channels.
         """
-        if self._association_state != self.State.ESTABLISHED:
+        if self._association_state != AssociationState.ESTABLISHED:
             return
 
         while self._data_channel_queue and not self._outbound_queue:
@@ -2110,7 +2121,7 @@ class RTCSctpTransport(EventEmitter):
 
         self._data_channels[channel.id] = channel
 
-        if self._association_state == self.State.ESTABLISHED:
+        if self._association_state == AssociationState.ESTABLISHED:
             channel._setReadyState("open")
 
     def _data_channel_open(self, channel: RTCDataChannel) -> None:
@@ -2269,13 +2280,3 @@ class RTCSctpTransport(EventEmitter):
         channel._addBufferedAmount(len(user_data))
         self._data_channel_queue.append((channel, pp_id, user_data))
         asyncio.ensure_future(self._data_channel_flush())
-
-    class State(enum.Enum):
-        CLOSED = 1
-        COOKIE_WAIT = 2
-        COOKIE_ECHOED = 3
-        ESTABLISHED = 4
-        SHUTDOWN_PENDING = 5
-        SHUTDOWN_SENT = 6
-        SHUTDOWN_RECEIVED = 7
-        SHUTDOWN_ACK_SENT = 8
