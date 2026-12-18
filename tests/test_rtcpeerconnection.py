@@ -6940,7 +6940,7 @@ a=rtpmap:8 PCMA/8000
         pc.createDataChannel("somechannel")
         transceiver = pc.addTransceiver("audio")
 
-        await pc.createOffer()
+        await pc.setLocalDescription(await pc.createOffer())
         param1 = (
             transceiver.receiver.transport.transport.iceGatherer.getLocalParameters()
         )
@@ -6954,6 +6954,8 @@ a=rtpmap:8 PCMA/8000
             pc.sctp.transport.transport.iceGatherer.getLocalParameters(),
         )
 
+        await pc.close()
+
     @asynctest
     async def test_bundlepolicy_transports_balanced(self) -> None:
         pc = RTCPeerConnection(RTCConfiguration(bundlePolicy=RTCBundlePolicy.BALANCED))
@@ -6961,6 +6963,7 @@ a=rtpmap:8 PCMA/8000
         transceiver2 = pc.addTransceiver("video")
         transceiver3 = pc.addTransceiver("audio")
         pc.createDataChannel("somechannel")
+        await pc.setLocalDescription(await pc.createOffer())
         self.assertNotEqual(
             transceiver1.receiver.transport, transceiver2.receiver.transport
         )
@@ -6982,6 +6985,8 @@ a=rtpmap:8 PCMA/8000
             transceiver1.receiver.transport.transport.iceGatherer.getLocalParameters(),
             pc.sctp.transport.transport.iceGatherer.getLocalParameters(),
         )
+
+        await pc.close()
 
     @asynctest
     async def test_bundlepolicy_transports_max_compat(self) -> None:
@@ -6992,6 +6997,7 @@ a=rtpmap:8 PCMA/8000
         transceiver2 = pc.addTransceiver("video")
         transceiver3 = pc.addTransceiver("audio")
         pc.createDataChannel("somechannel")
+        await pc.setLocalDescription(await pc.createOffer())
         self.assertNotEqual(
             transceiver1.receiver.transport, transceiver2.receiver.transport
         )
@@ -7014,6 +7020,8 @@ a=rtpmap:8 PCMA/8000
             pc.sctp.transport.transport.iceGatherer.getLocalParameters(),
         )
 
+        await pc.close()
+
     @asynctest
     async def test_bundlepolicy_transports_max_bundle(self) -> None:
         pc = RTCPeerConnection(
@@ -7023,6 +7031,10 @@ a=rtpmap:8 PCMA/8000
         transceiver2 = pc.addTransceiver("video")
         transceiver3 = pc.addTransceiver("audio")
         pc.createDataChannel("somechannel")
+        await pc.createOffer()
+        self.assertIsNone(pc.sctp)
+
+        await pc.setLocalDescription(await pc.createOffer())
         self.assertEqual(
             transceiver1.receiver.transport, transceiver2.receiver.transport
         )
@@ -7043,6 +7055,8 @@ a=rtpmap:8 PCMA/8000
             transceiver1.receiver.transport.transport.iceGatherer.getLocalParameters(),
             pc.sctp.transport.transport.iceGatherer.getLocalParameters(),
         )
+
+        await pc.close()
 
     async def _test_connect_without_local_candidates(
         self, pc1: RTCPeerConnection
