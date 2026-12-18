@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import functools
 import logging
 import random
@@ -47,7 +48,7 @@ from .stats import (
     RTCRemoteInboundRtpStreamStats,
     RTCStatsReport,
 )
-from .utils import random16, random32, uint16_add, uint32_add
+from .utils import random16, random32, uint16_add, uint16_gte, uint32_add
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,8 @@ class RTCRtpSender:
         self.__force_keyframe = False
         self.__loop = asyncio.get_event_loop()
         self.__mid: Optional[str] = None
+        # The first sequence number carrying the MID, for SSRCs which still send it.
+        self.__mid_unacked: dict[int, int] = {}
         self.__rtp_exited = asyncio.Event()
         self.__rtp_header_extensions_map = rtp.HeaderExtensionsMap()
         # The size of an RTP packet without its payload.
@@ -167,6 +170,7 @@ class RTCRtpSender:
         self.__rtcp_task: Optional[asyncio.Future[None]] = None
         self.__rtx_payload_type: Optional[int] = None
         self.__rtx_sequence_number = random_sequence_number()
+        self.__sequence_number = random_sequence_number()
         self.__started = False
         self.__stats = RTCStatsReport()
         # SSRCs are only unique within an RTP session (RFC 3550 section 3), so
@@ -340,6 +344,12 @@ class RTCRtpSender:
         # IDs of the latest negotiation.
         self.__transport._register_rtp_sender(self, parameters)
         self.__rtp_header_extensions_map.configure(parameters)
+
+        # Earlier packets may have lacked the MID or used another transport.
+        self.__mid_unacked = {
+            self._ssrc: self.__sequence_number,
+            self._rtx_ssrc: self.__rtx_sequence_number,
+        }
         self.__rtp_overhead = self._measure_rtp_overhead()
 
         if not self.__started:
@@ -393,6 +403,22 @@ class RTCRtpSender:
                         fractionLost=report.fraction_lost / 256,
                     )
                 )
+
+            for report in packet.reports:
+                # Packets carry the MID until a report block on their SSRC shows
+                # that one of them was received (RFC 7941 section 4.2.3).
+                first = self.__mid_unacked.get(report.ssrc)
+                if first is not None and uint16_gte(
+                    report.highest_sequence & 0xFFFF, first
+                ):
+                    # A MID needing two-byte headers is kept, as a stream must not
+                    # mix them with one-byte headers (RFC 8285 section 4.1.2).
+                    profile, _ = self.__rtp_header_extensions_map.set(
+                        rtp.HeaderExtensions(mid=self.__mid)
+                    )
+                    if profile == 0xBEDE:
+                        del self.__mid_unacked[report.ssrc]
+                        self.__rtp_overhead = self._measure_rtp_overhead()
         elif isinstance(packet, RtcpXrPacket):
             # Only answer the receiver of our stream, others are answered by the
             # sender of the stream they receive.
@@ -409,6 +435,9 @@ class RTCRtpSender:
         elif isinstance(packet, RtcpRtpfbPacket) and packet.fmt == RTCP_RTPFB_NACK:
             self.__nack_count += 1
             for seq in packet.lost:
+                # RTX packets have their own sequence numbers (RFC 4588 section 4).
+                if packet.media_ssrc == self._rtx_ssrc:
+                    continue
                 # Retransmissions are limited to one per packet sent, and NACKs
                 # beyond that are ignored to limit the bitrate (RFC 4588 section 7).
                 if not self.__rtx_budget:
@@ -416,10 +445,11 @@ class RTCRtpSender:
                     break
                 await self._retransmit(seq)
         elif isinstance(packet, RtcpPsfbPacket) and packet.fmt in (
-            RTCP_PSFB_FIR,  # Full Instantaneous Resolution
-            RTCP_PSFB_PLI,  # Picture Loss Indication
+            RTCP_PSFB_FIR,
+            RTCP_PSFB_PLI,
         ):
-            self._send_keyframe()
+            if packet.media_ssrc == self._ssrc:
+                self._send_keyframe()
         elif isinstance(packet, RtcpPsfbPacket) and packet.fmt == RTCP_PSFB_APP:
             try:
                 bitrate, ssrcs = unpack_remb_fci(packet.fci)
@@ -440,14 +470,13 @@ class RTCRtpSender:
         self._set_header_extensions(
             packet, audio_level=0 if self.__kind == "audio" else None
         )
+        overhead = len(packet.serialize(self.__rtp_header_extensions_map))
         if self.__rtx_payload_type is not None:
-            packet = wrap_rtx(
-                packet,
-                payload_type=self.__rtx_payload_type,
-                sequence_number=0,
-                ssrc=self._rtx_ssrc,
+            rtx = self._wrap_rtx(packet, self.__rtx_payload_type)
+            overhead = max(
+                overhead, len(rtx.serialize(self.__rtp_header_extensions_map))
             )
-        return len(packet.serialize(self.__rtp_header_extensions_map))
+        return overhead
 
     async def _next_encoded_frame(
         self, codec: RTCRtpCodecParameters, track: MediaStreamTrack
@@ -508,12 +537,7 @@ class RTCRtpSender:
             payload_size = len(packet.payload)
             rtx_payload_type = self.__rtx_payload_type
             if rtx_payload_type is not None:
-                packet = wrap_rtx(
-                    packet,
-                    payload_type=rtx_payload_type,
-                    sequence_number=self.__rtx_sequence_number,
-                    ssrc=self._rtx_ssrc,
-                )
+                packet = self._wrap_rtx(packet, rtx_payload_type)
                 self.__rtx_sequence_number = uint16_add(self.__rtx_sequence_number, 1)
 
             self.__log_debug("> %s", packet)
@@ -540,7 +564,6 @@ class RTCRtpSender:
         self.__rtp_started.set()
 
         codec = self.__codec
-        sequence_number = random_sequence_number()
         timeline = RtpTimeline(codec.clockRate)
         sending_resumed = True
         source = None
@@ -607,9 +630,10 @@ class RTCRtpSender:
                 for i, payload in enumerate(enc_frame.payloads):
                     packet = RtpPacket(
                         payload_type=codec.payloadType,
-                        sequence_number=sequence_number,
+                        sequence_number=self.__sequence_number,
                         timestamp=timestamp,
                     )
+                    self.__sequence_number = uint16_add(self.__sequence_number, 1)
                     packet.ssrc = self._ssrc
                     packet.payload = payload
                     if self.__kind == "audio":
@@ -636,7 +660,6 @@ class RTCRtpSender:
 
                     self.__octet_count += len(payload)
                     self.__packet_count += 1
-                    sequence_number = uint16_add(sequence_number, 1)
 
                 self.__frames_sent += 1
                 sending_resumed = False
@@ -752,12 +775,26 @@ class RTCRtpSender:
     def _set_header_extensions(
         self, packet: RtpPacket, audio_level: Optional[int]
     ) -> None:
-        # The size of these only changes when parameters are negotiated, as their
-        # overhead is measured by `send()`.
+        # Their overhead is measured again when parameters are negotiated and when
+        # the MID is acknowledged.
         packet.extensions.abs_send_time = (clock.current_ntp_time() >> 14) & 0x00FFFFFF
-        packet.extensions.mid = self.__mid
+        if self._ssrc in self.__mid_unacked:
+            packet.extensions.mid = self.__mid
         if audio_level is not None:
             packet.extensions.audio_level = (False, -audio_level)
+
+    def _wrap_rtx(self, packet: RtpPacket, payload_type: int) -> RtpPacket:
+        rtx = wrap_rtx(
+            packet,
+            payload_type=payload_type,
+            sequence_number=self.__rtx_sequence_number,
+            ssrc=self._rtx_ssrc,
+        )
+        rtx.extensions = dataclasses.replace(
+            rtx.extensions,
+            mid=self.__mid if self._rtx_ssrc in self.__mid_unacked else None,
+        )
+        return rtx
 
     def __log_warning(self, msg: str, *args: object) -> None:
         logger.warning(f"RTCRtpsender(%s) {msg}", self.__kind, *args)
