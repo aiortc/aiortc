@@ -30,7 +30,7 @@ dependencies = [
     "cryptography>=44.0.0",
     "google-crc32c>=1.1",
     "pyee>=13.0.0",
-    "pylibsrtp>=0.10.0",
+    "pylibsrtp>=0.10.0,<2.0.0",
     "pyopenssl>=25.0.0",
 ]
 dynamic = ["version"]
