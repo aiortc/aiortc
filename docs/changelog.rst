@@ -3,6 +3,63 @@ Changelog
 
 .. currentmodule:: aiortc
 
+1.18.0
+------
+
+Peer connection
+...............
+
+ * Report exceptions raised by event handlers to the event loop instead of
+   raising them, as they could close the DTLS transport or leave
+   :meth:`RTCPeerConnection.close` unfinished.
+ * Raise an `InvalidStateError` from :meth:`RTCPeerConnection.addIceCandidate`
+   and :meth:`RTCPeerConnection.createDataChannel` on a closed connection.
+
+SDP
+...
+
+ * Reject re-offers which duplicate a MID or change the media type of an "m="
+   section.
+ * Reject MIDs longer than 255 bytes, and ignore header extensions whose ID
+   cannot be used in an RTP packet, instead of silently not sending media.
+
+RTP
+...
+
+ * Limit video SRTP datagrams to 1200 bytes, to fit the minimum IPv6 MTU.
+ * Hold video frames back until a keyframe after a loss, instead of decoding
+   corrupted video, and send at most one Picture Loss Indication (PLI) every
+   200 ms.
+ * Repeat NACKs and PLIs on a timer, and give up on a missing video packet
+   after one second even if the sender falls silent, so that a lost NACK or
+   retransmission no longer freezes video until the next keyframe.
+
+Data channels
+.............
+
+ * Fire `statechange` events on :class:`RTCSctpTransport`, which now starts in
+   the "connecting" state and becomes "closed" when a shutdown is received or
+   the DTLS transport closes.
+ * Close all data channels when the connection goes away, including those
+   which are still connecting.
+ * Fix data channels with non-ASCII labels or protocols, and reject labels and
+   protocols longer than 65535 bytes.
+ * Fix SCTP state handling bugs found by fuzzing, which could stop the DTLS
+   transport or shrink the receive window for good.
+
+Statistics
+..........
+
+ * Measure the round-trip time of received media with RTCP XR, and add
+   `roundTripTime`, `totalRoundTripTime` and `roundTripTimeMeasurements` to
+   :class:`RTCRemoteOutboundRtpStreamStats`.
+
+Media
+.....
+
+ * Add :attr:`MediaStreamTrack.contentHint`. A "music" hint makes the Opus
+   encoder use its "audio" application, which does not distort music.
+
 1.17.2
 ------
 
