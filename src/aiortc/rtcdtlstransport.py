@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 # fragmentation (RFC 8261 section 5, RFC 8085 section 3.2).
 MAX_DATAGRAM_LENGTH = 1200
 
+# A datagram BIO discards what does not fit in the read buffer.
+DTLS_MAX_READ_LENGTH = 65535
+
 # Mapping of supported `RTCDtlsFingerprint` algorithms to the
 # corresponding argument for `x509.Certificate.fingerprint`.
 X509_DIGEST_ALGORITHMS = {
@@ -457,6 +460,7 @@ class RTCDtlsTransport(EventEmitter):
         # SSL
         self._srtp_profiles = SRTP_PROFILES
         self._ssl: Optional[SSL.Connection] = None
+        self._datagram_bio = False
         self.__local_certificate = certificate
 
     @property
@@ -594,11 +598,15 @@ class RTCDtlsTransport(EventEmitter):
                 self._set_role("client")
 
         # Initialise SSL.
-        self._ssl = SSL.Connection(
-            self.__local_certificate._create_ssl_context(
-                srtp_profiles=self._srtp_profiles
-            )
+        ctx = self.__local_certificate._create_ssl_context(
+            srtp_profiles=self._srtp_profiles
         )
+        try:
+            self._ssl = SSL.Connection(ctx, datagram=True)  # type: ignore[call-arg]
+            self._datagram_bio = True
+        except (NotImplementedError, TypeError):
+            self._ssl = SSL.Connection(ctx)
+            self._datagram_bio = False
         # Size records to fit the path MTU (RFC 6347 section 4.1.1).
         self._ssl.set_ciphertext_mtu(MAX_DATAGRAM_LENGTH)
         if self._role == "server":
@@ -835,15 +843,20 @@ class RTCDtlsTransport(EventEmitter):
         """
         Flush outgoing data which OpenSSL put in our BIO to the transport.
         """
-        data = b""
+        chunks: list[bytes] = []
         try:
             while True:
-                data += self._ssl.bio_read(1500)
+                chunks.append(self._ssl.bio_read(DTLS_MAX_READ_LENGTH))
         except SSL.Error:
             pass
 
-        # Records MUST NOT span datagrams (RFC 9147 section 4.3).
-        for datagram in pack_dtls_records(data):
+        if self._datagram_bio:
+            datagrams = chunks
+        else:
+            # Records MUST NOT span datagrams (RFC 9147 section 4.3).
+            datagrams = pack_dtls_records(b"".join(chunks))
+
+        for datagram in datagrams:
             await self.transport._send(datagram)
             self.__tx_bytes += len(datagram)
             self.__tx_packets += 1
