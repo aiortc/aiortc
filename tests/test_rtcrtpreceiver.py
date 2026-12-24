@@ -821,9 +821,9 @@ class RTCRtpReceiverTest(CodecTestCase):
                 await receiver._retry_feedback()
             self.assertEqual(nacks, [(1234, [1])])
 
-            # After a BYE, there is nothing left to receive.
+            # After a disconnect, there is nothing left to receive.
             receiver._enabled = True
-            await receiver._handle_rtcp_packet(RtcpByePacket(sources=[1234]))
+            receiver._handle_disconnect()
             with patch("time.monotonic", return_value=0.5):
                 await receiver._retry_feedback()
             self.assertEqual(nacks, [(1234, [1])])
@@ -1266,6 +1266,28 @@ class RTCRtpReceiverTest(CodecTestCase):
             # receive RTX with unknown SSRC
             packet = RtpPacket(payload_type=101, ssrc=1234)
             await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+    @asynctest
+    async def test_rtcp_bye(self) -> None:
+        async with create_receiver("audio") as receiver:
+            receiver._track = RemoteStreamTrack(kind="audio")
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[PCMU_CODEC]))
+            packets = create_rtp_packets(20, payload=bytes(160))
+
+            # The source says goodbye, then resumes sending.
+            for packet in packets[:10]:
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+            await receiver._handle_rtcp_packet(RtcpByePacket(sources=[1234]))
+            for packet in packets[10:]:
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # The track delivers the frames from before and after the BYE.
+            for i in range(15):
+                frame = self.ensureIsInstance(
+                    await receiver.track.recv(), av.AudioFrame
+                )
+                self.assertEqual(frame.pts, i * 160)
+            self.assertEqual(receiver.track.readyState, "live")
 
     @patch("aiortc.rtcrtpreceiver.random")
     @asynctest

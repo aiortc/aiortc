@@ -30,7 +30,6 @@ from .rtp import (
     RTCP_RTPFB_NACK,
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
-    RtcpByePacket,
     RtcpPsfbPacket,
     RtcpReceiverInfo,
     RtcpRrPacket,
@@ -642,8 +641,6 @@ class RTCRtpReceiver:
                         remote.roundTripTime = rtt
                         remote.totalRoundTripTime += rtt
                         remote.roundTripTimeMeasurements += 1
-        elif isinstance(packet, RtcpByePacket):
-            self.__stop_decoder()
 
     async def _handle_rtp_packet(self, packet: RtpPacket, arrival_time_ms: int) -> None:
         """
