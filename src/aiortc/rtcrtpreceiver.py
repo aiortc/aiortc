@@ -30,6 +30,7 @@ from .rtp import (
     RTCP_RTPFB_NACK,
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
+    RtcpByePacket,
     RtcpPsfbPacket,
     RtcpReceiverInfo,
     RtcpRrPacket,
@@ -641,6 +642,14 @@ class RTCRtpReceiver:
                         remote.roundTripTime = rtt
                         remote.totalRoundTripTime += rtt
                         remote.roundTripTimeMeasurements += 1
+        elif isinstance(packet, RtcpByePacket):
+            # Stop requesting retransmissions from the source (RFC 4588 section 5.3).
+            if (
+                self.__nack_generator is not None
+                and self.__last_packet is not None
+                and self.__last_packet[2].ssrc in packet.sources
+            ):
+                self.__nack_generator.missing.clear()
 
     async def _handle_rtp_packet(self, packet: RtpPacket, arrival_time_ms: int) -> None:
         """
