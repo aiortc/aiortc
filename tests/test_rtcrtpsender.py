@@ -33,6 +33,7 @@ from aiortc.rtp import (
     RTP_HISTORY_SIZE,
     AnyRtcpPacket,
     RtcpByePacket,
+    RtcpPacket,
     RtcpPsfbPacket,
     RtcpReceiverInfo,
     RtcpRrPacket,
@@ -802,6 +803,44 @@ class RTCRtpSenderTest(TestCase):
                 outbound_rtp.bytesSent,
                 sum(len(p.payload) - (2 if p.ssrc == 2345 else 0) for p in sent),
             )
+
+    @asynctest
+    async def test_rtcp_bye(self) -> None:
+        for codecs, retransmit, sources in [
+            ([VP8_CODEC], True, [1234]),
+            ([VP8_CODEC, VP8_RTX_CODEC], False, [1234]),
+            ([VP8_CODEC, VP8_RTX_CODEC], True, [1234, 2345]),
+        ]:
+            with self.subTest(codecs=codecs, retransmit=retransmit):
+                byes: list[AnyRtcpPacket] = []
+                queue: asyncio.Queue[RtpPacket] = asyncio.Queue()
+
+                async def mock_send_rtp(data: bytes) -> None:
+                    if is_rtcp(data):
+                        byes.extend(
+                            packet
+                            for packet in RtcpPacket.parse(data)
+                            if isinstance(packet, RtcpByePacket)
+                        )
+                    else:
+                        await queue.put(RtpPacket.parse(data))
+
+                async with dummy_dtls_transport_pair() as (local_transport, _):
+                    local_transport._send_rtp = mock_send_rtp  # type: ignore
+
+                    sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+                    sender._ssrc = 1234
+                    sender._rtx_ssrc = 2345
+                    await sender.send(RTCRtpSendParameters(codecs=codecs))
+
+                    packet = await queue.get()
+                    if retransmit:
+                        await sender._retransmit(packet.sequence_number)
+                    self.assertEqual(byes, [])
+
+                    # The BYE lists the streams which were sent.
+                    await sender.stop()
+                    self.assertEqual(byes, [RtcpByePacket(sources=sources)])
 
     @patch("aiortc.rtcrtpsender.random")
     @asynctest

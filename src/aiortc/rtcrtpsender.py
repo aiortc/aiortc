@@ -731,9 +731,11 @@ class RTCRtpSender:
         except asyncio.CancelledError:
             pass
 
-        # RTCP BYE
-        packet = RtcpByePacket(sources=[self._ssrc])
-        await self._send_rtcp([packet])
+        # The BYE includes the RTX stream if it was used (RFC 4588 section 6.1).
+        sources = [self._ssrc]
+        if self.__retransmitted_packets_sent > self.__stream_retransmitted_packets_sent:
+            sources.append(self._rtx_ssrc)
+        await self._send_rtcp([RtcpByePacket(sources=sources)])
 
         self.__log_debug("- RTCP finished")
         self.__rtcp_exited.set()
