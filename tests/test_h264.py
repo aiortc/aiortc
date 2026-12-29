@@ -320,6 +320,33 @@ class H264Test(CodecTestCase):
             data = b"".join(h264_depayload(p) for p in payloads)
             self.assertEqual(h264_is_keyframe(data), keyframe)
 
+    def test_is_keyframe_requires_first_slice_of_picture(self) -> None:
+        start_code = b"\x00\x00\x00\x01"
+        sps = bytes([0x67, 0x42, 0xC0, 0x1F])
+        idr_first_slice = bytes([0x65, 0x88, 0x84])
+        idr_later_slice = bytes([0x65, 0x40, 0x20])
+        non_idr_slice = bytes([0x41, 0x9A, 0x02])
+
+        # A complete keyframe holds the parameter sets and the first IDR slice.
+        self.assertTrue(
+            h264_is_keyframe(start_code + sps + start_code + idr_first_slice)
+        )
+        # A keyframe split into several slices remains a keyframe.
+        self.assertTrue(
+            h264_is_keyframe(
+                start_code + idr_first_slice + start_code + idr_later_slice
+            )
+        )
+        # A picture whose first slice was lost starts with a later slice.
+        self.assertFalse(h264_is_keyframe(start_code + idr_later_slice))
+        # Data which does not start at a NAL unit boundary is not a keyframe,
+        # even when it holds IDR slices further on.
+        self.assertFalse(h264_is_keyframe(b"\x65\x88" + start_code + idr_later_slice))
+        # A non-IDR slice is not a keyframe.
+        self.assertFalse(h264_is_keyframe(start_code + non_idr_slice))
+        # A truncated IDR slice has no complete slice header.
+        self.assertFalse(h264_is_keyframe(start_code + bytes([0x65])))
+
     def test_frame_encoder(self) -> None:
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
 

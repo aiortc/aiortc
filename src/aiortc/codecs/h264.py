@@ -323,7 +323,18 @@ def h264_depayload(payload: bytes) -> bytes:
 
 
 def h264_is_keyframe(data: bytes) -> bool:
-    return any(
-        nalu and nalu[0] & 0x1F == NAL_TYPE_IDR
-        for nalu in data.split(bytes([0, 0, 0, 1]))
-    )
+    start_code = bytes([0, 0, 0, 1])
+    if not data.startswith(start_code):
+        # The frame does not start at a NAL unit boundary, so its first slice
+        # was lost or the data starts mid-slice.
+        return False
+
+    for nalu in data.split(start_code):
+        if not nalu:
+            continue
+        nal_type = nalu[0] & 0x1F
+        if 1 <= nal_type <= NAL_TYPE_IDR:
+            # The first slice of the picture starts at macroblock 0, which is
+            # the value 0 of first_mb_in_slice, encoded as a single 1 bit.
+            return nal_type == NAL_TYPE_IDR and len(nalu) > 1 and (nalu[1] & 0x80) != 0
+    return False
