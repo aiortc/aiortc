@@ -4,6 +4,12 @@ from typing import Optional
 from .rtp import RtpPacket
 from .utils import uint16_add, uint16_gt
 
+# How long to wait for a decodable frame while media is pending before a keyframe
+# is needed. Unless one is needed anyway, leave time to repeat a NACK.
+# libwebrtc also uses 200 ms if it needs a keyframe.
+FRAME_TIMEOUT = 0.5
+KEYFRAME_TIMEOUT = 0.2
+
 MAX_MISORDER = 100
 
 
@@ -222,6 +228,8 @@ class VideoJitterBuffer(JitterBuffer):
     def __init__(self, capacity: int) -> None:
         super().__init__(capacity)
         self.keyframe_required = True
+        # Since when media is pending without a decodable frame.
+        self._waiting_since: Optional[float] = None
 
     def add(
         self, packet: RtpPacket, retransmitted: bool = False
@@ -251,14 +259,27 @@ class VideoJitterBuffer(JitterBuffer):
             else:
                 self.keyframe_required = False
                 released.append(frame)
+        if released:
+            self._waiting_since = None
         return dropped and self.keyframe_required, released
 
-    @property
-    def has_media(self) -> bool:
+    def check_timeout(self, now: float) -> bool:
         """
-        Whether the buffer holds media, ignoring packets which are only padding.
+        Update how long media is pending without a decodable frame, and return
+        whether to request a keyframe. This needs to be called regularly.
         """
-        return any(packet is not None and packet._data for packet in self._packets)
+        # A pause between frames is not a reason to need a keyframe, even if the
+        # sender fills it with padding.
+        if not self.keyframe_required and not any(
+            packet is not None and packet._data for packet in self._packets
+        ):
+            self._waiting_since = None
+            return False
+
+        if self._waiting_since is None:
+            self._waiting_since = now
+        timeout = KEYFRAME_TIMEOUT if self.keyframe_required else FRAME_TIMEOUT
+        return now - self._waiting_since >= timeout
 
     def _find_keyframe(self, packet: RtpPacket) -> Optional[int]:
         """

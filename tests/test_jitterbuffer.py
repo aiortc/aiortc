@@ -664,21 +664,6 @@ class JitterBufferTest(TestCase):
         self.assertEqual(released, [b"0002", b"0003", b"0005"])
         self.assertEqual(jbuffer.frames_dropped, 3)
 
-    def test_has_media(self) -> None:
-        jbuffer = VideoJitterBuffer(capacity=4)
-        self.assertFalse(jbuffer.has_media)
-
-        # A packet which is only padding does not count.
-        packet = RtpPacket(sequence_number=0, timestamp=0)
-        packet._data = b""
-        jbuffer.add(packet)
-        self.assertFalse(jbuffer.has_media)
-
-        packet = RtpPacket(sequence_number=2, timestamp=3000)
-        packet._data = b"0002"
-        jbuffer.add(packet)
-        self.assertTrue(jbuffer.has_media)
-
     def test_remove_video_frames_before_keyframe(self) -> None:
         """
         Video jitter buffer, complete frames skipped for a keyframe are counted.
@@ -706,6 +691,44 @@ class JitterBufferTest(TestCase):
             released += [x.data for x in frames]
         self.assertEqual(released, [b"0000", b"0007"])
         self.assertEqual(jbuffer.frames_dropped, 2)
+
+    def test_check_timeout(self) -> None:
+        """
+        Video jitter buffer, a keyframe is needed if there is no frame for too long.
+        """
+        jbuffer = VideoJitterBuffer(capacity=16)
+
+        # The stream has to start with a keyframe.
+        self.assertFalse(jbuffer.check_timeout(0.0))
+        self.assertFalse(jbuffer.check_timeout(0.125))
+        self.assertTrue(jbuffer.check_timeout(0.25))
+
+        # Once it arrives, padding does not count as pending media.
+        for sequence_number, data in [(0, b"0000"), (1, b"")]:
+            packet = RtpPacket(
+                sequence_number=sequence_number, marker=int(sequence_number == 0)
+            )
+            packet._data = data
+            packet._is_keyframe = sequence_number == 0
+            jbuffer.add(packet)
+        self.assertFalse(jbuffer.check_timeout(1.0))
+        self.assertFalse(jbuffer.check_timeout(2.0))
+
+        # Packet 2 is lost.
+        packet = RtpPacket(sequence_number=3, timestamp=6000, marker=1)
+        packet._data = b"0003"
+        jbuffer.add(packet)
+        self.assertFalse(jbuffer.check_timeout(3.0))
+        self.assertFalse(jbuffer.check_timeout(3.25))
+        self.assertTrue(jbuffer.check_timeout(3.5))
+
+        # It still arrives, so both frames are complete.
+        packet = RtpPacket(sequence_number=2, timestamp=3000, marker=1)
+        packet._data = b"0002"
+        request_keyframe, frames = jbuffer.add(packet)
+        self.assertFrames(frames, [(b"0002", 3000), (b"0003", 6000)])
+        self.assertFalse(request_keyframe)
+        self.assertFalse(jbuffer.check_timeout(4.0))
 
     def test_request_keyframe(self) -> None:
         """

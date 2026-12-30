@@ -55,12 +55,6 @@ logger = logging.getLogger(__name__)
 # Interval between checks for feedback to send or repeat.
 FEEDBACK_CHECK_INTERVAL = 0.1
 
-# How long to wait for a decodable frame while media is pending before sending a
-# PLI. Unless a keyframe is needed anyway, leave time to repeat a NACK.
-# libwebrtc also uses 200 ms if it needs a keyframe.
-FRAME_TIMEOUT = 0.5
-KEYFRAME_TIMEOUT = 0.2
-
 # Wait before requesting a missing packet again. This should exceed the RTT, but a
 # static value is allowed (RFC 4588 section 6.3).
 NACK_RETRY_INTERVAL = 0.2
@@ -380,8 +374,6 @@ class RTCRtpReceiver:
         self.__stopped = False
         self.__timestamp_mapper = TimestampMapper()
         self.__transport = transport
-        # Since when media is pending without a decodable frame.
-        self.__waiting_since: Optional[float] = None
 
         # RTCP
         self.__lsr: dict[int, int] = {}
@@ -727,8 +719,6 @@ class RTCRtpReceiver:
                     encoded_frame.timestamp
                 )
                 self.__decoder_queue.put((codec, encoded_frame))
-        if encoded_frames:
-            self.__waiting_since = None
 
         # Report the lost picture data to the sender (RFC 4585 section 6.3.1.1).
         if request_keyframe:
@@ -758,25 +748,12 @@ class RTCRtpReceiver:
                 media_ssrc, sorted(self.__nack_generator.missing)
             )
 
-        # A pause between frames is not a reason to send a PLI.
-        if (
-            not self.__jitter_buffer.keyframe_required
-            and not self.__jitter_buffer.has_media
-        ):
-            self.__waiting_since = None
-            return
-        if self.__waiting_since is None:
-            self.__waiting_since = now
+        timed_out = self.__jitter_buffer.check_timeout(now)
 
         # Leave the keyframe some time to arrive before repeating a PLI, and stop if
         # the sender is gone.
-        timeout = (
-            KEYFRAME_TIMEOUT
-            if self.__jitter_buffer.keyframe_required
-            else FRAME_TIMEOUT
-        )
         if (
-            now - self.__waiting_since >= timeout
+            timed_out
             and (self.__last_pli is None or now - self.__last_pli >= PLI_RETRY_INTERVAL)
             and now - received_at < PLI_RETRY_TIMEOUT
         ):
