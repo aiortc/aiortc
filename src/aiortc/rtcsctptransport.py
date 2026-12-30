@@ -6,8 +6,9 @@ import logging
 import math
 import os
 import time
+from bisect import bisect_left
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from struct import error as StructError
 from struct import pack, unpack_from
@@ -32,6 +33,7 @@ MAX_STREAMS = 65535
 SCTP_COMMON_HEADER_LENGTH = 12
 SCTP_CHUNK_HEADER_LENGTH = 4
 SCTP_DATA_CHUNK_HEADER_LENGTH = 16
+SCTP_SACK_CHUNK_HEADER_LENGTH = 16
 # SCTP packet must contain at least one chunk.
 SCTP_PACKET_MINIMUM_LENGTH = SCTP_COMMON_HEADER_LENGTH + SCTP_CHUNK_HEADER_LENGTH
 # The maximum size of an SCTP packet, including the common header, which
@@ -45,6 +47,11 @@ USERDATA_MAX_LENGTH = (
     // 4
     * 4
 )
+
+# The maximum number of Gap Ack Blocks and duplicate TSNs in a SACK chunk.
+SACK_MAX_ENTRIES = (
+    SCTP_MAX_PACKET_LENGTH - SCTP_COMMON_HEADER_LENGTH - SCTP_SACK_CHUNK_HEADER_LENGTH
+) // 4
 
 # The maximum message size we advertise in our SDP.
 LOCAL_MAX_MESSAGE_SIZE = 262144
@@ -572,104 +579,154 @@ RECONFIG_PARAM_TYPES: dict[
 }
 
 
+@dataclass(slots=True)
+class InboundMessage:
+    """
+    A user message, or consecutive fragments of one.
+    """
+
+    chunks: list[DataChunk]
+
+    @property
+    def data(self) -> bytes:
+        return b"".join([chunk.user_data for chunk in self.chunks])
+
+    @property
+    def is_complete(self) -> bool:
+        return self.is_started and bool(self.chunks[-1].flags & SCTP_DATA_LAST_FRAG)
+
+    @property
+    def is_started(self) -> bool:
+        return bool(self.chunks[0].flags & SCTP_DATA_FIRST_FRAG)
+
+    def is_followed_by(self, other: "InboundMessage") -> bool:
+        """
+        Whether the other fragments continue this message.
+        """
+        last = self.chunks[-1]
+        return (
+            tsn_plus_one(last.tsn) == other.chunks[0].tsn
+            and last.stream_id == other.chunks[0].stream_id
+            and not last.flags & SCTP_DATA_LAST_FRAG
+            and not other.is_started
+        )
+
+    def join(self, other: "InboundMessage") -> "InboundMessage":
+        """
+        Join the fragments which follow, and return the resulting message.
+        """
+        # Add to the longest list, as copying it for each fragment makes the
+        # cost quadratic.
+        if len(self.chunks) >= len(other.chunks):
+            self.chunks += other.chunks
+            return self
+        else:
+            other.chunks[:0] = self.chunks
+            return other
+
+
+class InboundReassembly:
+    """
+    The incomplete messages of all the streams.
+    """
+
+    def __init__(self) -> None:
+        # Sorted by TSN.
+        self.messages: list[InboundMessage] = []
+
+    def add_chunk(self, chunk: DataChunk) -> Optional[InboundMessage]:
+        """
+        Add a chunk, and return its message if it is now complete.
+        """
+        message = InboundMessage([chunk])
+        if message.is_complete:
+            return message
+
+        # Fragments have consecutive TSNs (RFC 9260 section 6.9), so only the
+        # neighbours can belong to the same message.
+        start = stop = self._find_after(chunk.tsn)
+        if start > 0 and self.messages[start - 1].is_followed_by(message):
+            start -= 1
+            message = self.messages[start].join(message)
+        if stop < len(self.messages) and message.is_followed_by(self.messages[stop]):
+            message = message.join(self.messages[stop])
+            stop += 1
+
+        if message.is_complete:
+            del self.messages[start:stop]
+            return message
+        self.messages[start:stop] = [message]
+        return None
+
+    def prune(self, tsn: int, *, reset_streams: Sequence[int] = ()) -> int:
+        """
+        Remove the messages which miss a TSN up to the given cumulative TSN, and
+        return the size of their data (RFC 3758 section 3.6).
+        """
+        stop = self._find_after(tsn)
+        if stop > 0:
+            # Keep a message whose next fragment comes after the TSN, unless its
+            # stream is reset.
+            last = self.messages[stop - 1]
+            if (
+                last.is_started
+                and last.chunks[-1].tsn == tsn
+                and last.chunks[0].stream_id not in reset_streams
+            ):
+                stop -= 1
+
+        size = sum(
+            len(chunk.user_data)
+            for message in self.messages[:stop]
+            for chunk in message.chunks
+        )
+        del self.messages[:stop]
+        return size
+
+    def _find_after(self, tsn: int) -> int:
+        """
+        Return the index of the first message which starts after the given TSN.
+        """
+        return bisect_left(
+            self.messages,
+            True,
+            key=lambda message: uint32_gt(message.chunks[0].tsn, tsn),
+        )
+
+
 class InboundStream:
     def __init__(self) -> None:
-        self.reassembly: list[DataChunk] = []
+        # The complete messages waiting for an earlier one, sorted by stream
+        # sequence number.
+        self.messages: list[InboundMessage] = []
         self.sequence_number = 0
 
-    def add_chunk(self, chunk: DataChunk) -> None:
-        if not self.reassembly or uint32_gt(chunk.tsn, self.reassembly[-1].tsn):
-            self.reassembly.append(chunk)
-            return
-
-        for i, rchunk in enumerate(self.reassembly):
-            # should never happen, the chunk should have been eliminated
-            # as a duplicate when _mark_received() is called
-            assert rchunk.tsn != chunk.tsn, "duplicate chunk in reassembly"
-
-            if uint32_gt(rchunk.tsn, chunk.tsn):
-                self.reassembly.insert(i, chunk)
-                break
-
-    def pop_messages(self) -> Iterator[tuple[int, int, bytes]]:
-        pos = 0
-        start_pos = None
-        while pos < len(self.reassembly):
-            chunk = self.reassembly[pos]
-            if start_pos is None:
-                ordered = not (chunk.flags & SCTP_DATA_UNORDERED)
-                if not (chunk.flags & SCTP_DATA_FIRST_FRAG):
-                    if ordered:
-                        break
-                    else:
-                        pos += 1
-                        continue
-                if ordered and uint16_gt(chunk.stream_seq, self.sequence_number):
-                    break
-                expected_tsn = chunk.tsn
-                start_pos = pos
-            elif chunk.tsn != expected_tsn:
-                if ordered:
-                    break
-                else:
-                    start_pos = None
-                    pos += 1
-                    continue
-
-            if chunk.flags & SCTP_DATA_LAST_FRAG:
-                user_data = b"".join(
-                    [c.user_data for c in self.reassembly[start_pos : pos + 1]]
-                )
-                self.reassembly = (
-                    self.reassembly[:start_pos] + self.reassembly[pos + 1 :]
-                )
-                if ordered and chunk.stream_seq == self.sequence_number:
-                    self.sequence_number = uint16_add(self.sequence_number, 1)
-                pos = start_pos
-                # The next chunk starts a new message.
-                start_pos = None
-                yield (chunk.stream_id, chunk.protocol, user_data)
-            else:
-                pos += 1
-
-            expected_tsn = tsn_plus_one(expected_tsn)
-
-    def prune_chunks(self, tsn: int) -> int:
+    def add_message(self, message: InboundMessage) -> None:
         """
-        Prune chunks up to the given TSN.
-
-        A message whose fragments are received up to the given TSN and continue
-        after it is kept, as it is not missing any TSN up to the given TSN
-        (RFC 3758 section 3.6).
+        Add a complete ordered message.
         """
-        pos = -1
-        for i, chunk in enumerate(self.reassembly):
-            if uint32_gte(tsn, chunk.tsn):
-                pos = i
-            else:
+        stream_seq = message.chunks[0].stream_seq
+        if uint16_gt(stream_seq, self.sequence_number):
+            index = bisect_left(
+                self.messages,
+                True,
+                key=lambda other: uint16_gt(other.chunks[0].stream_seq, stream_seq),
+            )
+        else:
+            index = 0
+        self.messages.insert(index, message)
+
+    def pop_messages(self) -> Iterator[InboundMessage]:
+        """
+        Remove the messages which can be delivered.
+        """
+        while self.messages:
+            stream_seq = self.messages[0].chunks[0].stream_seq
+            if uint16_gt(stream_seq, self.sequence_number):
                 break
-
-        # Fragments have consecutive TSNs (RFC 9260 section 6.9), so look back
-        # from the given TSN for the first fragment of the message.
-        start = pos + 1
-        if (
-            pos >= 0
-            and self.reassembly[pos].tsn == tsn
-            and not (self.reassembly[pos].flags & SCTP_DATA_LAST_FRAG)
-        ):
-            expected_tsn = tsn
-            for i in range(pos, -1, -1):
-                chunk = self.reassembly[i]
-                if chunk.tsn != expected_tsn:
-                    break
-                if chunk.flags & SCTP_DATA_FIRST_FRAG:
-                    start = i
-                    break
-                expected_tsn = tsn_minus_one(expected_tsn)
-
-        size = sum(len(chunk.user_data) for chunk in self.reassembly[:start])
-        self.reassembly = self.reassembly[start:]
-        return size
+            if stream_seq == self.sequence_number:
+                self.sequence_number = uint16_add(self.sequence_number, 1)
+            yield self.messages.pop(0)
 
 
 @dataclass
@@ -723,12 +780,14 @@ class RTCSctpTransport(EventEmitter):
 
         # inbound
         self._advertised_rwnd = 1024 * 1024
+        self._inbound_reassembly = InboundReassembly()
         self._inbound_streams: dict[int, InboundStream] = {}
         self._inbound_streams_count = 0
         self._inbound_streams_max = MAX_STREAMS
         self._last_received_tsn: Optional[int] = None
         self._sack_duplicates: list[int] = []
-        self._sack_misordered: set[int] = set()
+        # The first and last TSN of each range received after a gap, sorted.
+        self._sack_ranges: list[tuple[int, int]] = []
         self._sack_needed = False
 
         # outbound
@@ -878,6 +937,20 @@ class RTCSctpTransport(EventEmitter):
             await self._send_chunk(chunk)
         except ConnectionError:
             pass
+
+    def _advance_received_tsn(self, tsn: int) -> None:
+        """
+        Advance the cumulative TSN, through any range it reaches.
+        """
+        self._last_received_tsn = tsn
+        count = 0
+        for first, last in self._sack_ranges:
+            if uint32_gt(first, tsn_plus_one(self._last_received_tsn)):
+                break
+            if uint32_gt(last, self._last_received_tsn):
+                self._last_received_tsn = last
+            count += 1
+        del self._sack_ranges[:count]
 
     def _build_init_ack(self, initiate_tag: int) -> InitAckChunk:
         """
@@ -1065,25 +1138,35 @@ class RTCSctpTransport(EventEmitter):
         """
         Mark an incoming data TSN as received.
         """
-        # it's a duplicate
-        if uint32_gte(self._last_received_tsn, tsn) or tsn in self._sack_misordered:
+        if uint32_gte(self._last_received_tsn, tsn):
             self._sack_duplicates.append(tsn)
             return True
 
-        # consolidate misordered entries
-        self._sack_misordered.add(tsn)
-        for tsn in sorted(self._sack_misordered):
-            if tsn == tsn_plus_one(self._last_received_tsn):
-                self._last_received_tsn = tsn
-            else:
-                break
+        if tsn == tsn_plus_one(self._last_received_tsn):
+            self._advance_received_tsn(tsn)
+            return False
 
-        # filter out obsolete entries
-        def is_obsolete(x: int) -> bool:
-            return uint32_gt(x, self._last_received_tsn)
-
-        self._sack_duplicates = list(filter(is_obsolete, self._sack_duplicates))
-        self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
+        # Find the first range which starts after the TSN.
+        start = stop = bisect_left(
+            self._sack_ranges, True, key=lambda r: uint32_gt(r[0], tsn)
+        )
+        first = last = tsn
+        if start > 0:
+            previous = self._sack_ranges[start - 1]
+            if uint32_gte(previous[1], tsn):
+                self._sack_duplicates.append(tsn)
+                return True
+            # Join the previous range.
+            if tsn_plus_one(previous[1]) == tsn:
+                first = previous[0]
+                start -= 1
+        if stop < len(self._sack_ranges):
+            # Join the next range.
+            following = self._sack_ranges[stop]
+            if tsn_plus_one(tsn) == following[0]:
+                last = following[1]
+                stop += 1
+        self._sack_ranges[start:stop] = [(first, last)]
         return False
 
     async def _receive(self, stream_id: int, pp_id: int, data: bytes) -> None:
@@ -1306,15 +1389,17 @@ class RTCSctpTransport(EventEmitter):
         if self._mark_received(chunk.tsn):
             return
 
-        # find stream
-        inbound_stream = self._get_inbound_stream(chunk.stream_id)
-
-        # defragment data
-        inbound_stream.add_chunk(chunk)
+        # Reassemble the message, then deliver those which are in order.
         self._advertised_rwnd -= len(chunk.user_data)
-        for message in inbound_stream.pop_messages():
-            self._advertised_rwnd += len(message[2])
-            await self._receive(*message)
+        message = self._inbound_reassembly.add_chunk(chunk)
+        if message is not None:
+            if message.chunks[0].flags & SCTP_DATA_UNORDERED:
+                await self._receive_message(message)
+            else:
+                inbound_stream = self._get_inbound_stream(chunk.stream_id)
+                inbound_stream.add_message(message)
+                for message in inbound_stream.pop_messages():
+                    await self._receive_message(message)
 
         await self._reset_deferred_streams()
 
@@ -1338,23 +1423,11 @@ class RTCSctpTransport(EventEmitter):
             )
             return
 
-        def is_obsolete(x: int) -> bool:
-            return uint32_gt(x, self._last_received_tsn)
+        # Advance the cumulative TSN, then remove the messages which miss a TSN.
+        self._advance_received_tsn(chunk.cumulative_tsn)
+        self._advertised_rwnd += self._inbound_reassembly.prune(self._last_received_tsn)
 
-        # advance cumulative TSN
-        self._last_received_tsn = chunk.cumulative_tsn
-        self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
-        for tsn in sorted(self._sack_misordered):
-            if tsn == tsn_plus_one(self._last_received_tsn):
-                self._last_received_tsn = tsn
-            else:
-                break
-
-        # filter out obsolete entries
-        self._sack_duplicates = list(filter(is_obsolete, self._sack_duplicates))
-        self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
-
-        # update reassembly
+        # Deliver the messages which were waiting for the abandoned ones.
         for stream_id, stream_seq in chunk.streams:
             inbound_stream = self._get_inbound_stream(stream_id)
 
@@ -1364,16 +1437,19 @@ class RTCSctpTransport(EventEmitter):
             if uint16_gt(sequence_number, inbound_stream.sequence_number):
                 inbound_stream.sequence_number = sequence_number
             for message in inbound_stream.pop_messages():
-                self._advertised_rwnd += len(message[2])
-                await self._receive(*message)
-
-        # prune obsolete chunks
-        for stream_id, inbound_stream in self._inbound_streams.items():
-            self._advertised_rwnd += inbound_stream.prune_chunks(
-                self._last_received_tsn
-            )
+                await self._receive_message(message)
 
         await self._reset_deferred_streams()
+
+    async def _receive_message(self, message: InboundMessage) -> None:
+        """
+        Release a message from the receive window and deliver it.
+        """
+        data = message.data
+        self._advertised_rwnd += len(data)
+        await self._receive(
+            message.chunks[0].stream_id, message.chunks[0].protocol, data
+        )
 
     async def _receive_sack_chunk(self, chunk: SackChunk) -> None:
         """
@@ -1589,12 +1665,17 @@ class RTCSctpTransport(EventEmitter):
         ):
             self._reconfig_deferred = None
 
+            # Discard the data of the streams.
+            self._advertised_rwnd += self._inbound_reassembly.prune(
+                self._last_received_tsn, reset_streams=request.streams
+            )
+
             # mark closed inbound streams
             for stream_id in request.streams:
                 inbound_stream = self._inbound_streams.pop(stream_id, None)
                 if inbound_stream is not None:
                     self._advertised_rwnd += sum(
-                        len(chunk.user_data) for chunk in inbound_stream.reassembly
+                        len(message.data) for message in inbound_stream.messages
                     )
 
                 # close data channel
@@ -1710,21 +1791,21 @@ class RTCSctpTransport(EventEmitter):
         """
         Build and send a selective acknowledgement (SACK) chunk.
         """
-        gaps: list[list[int]] = []
-        gap_next = None
-        for tsn in sorted(self._sack_misordered):
-            pos = (tsn - self._last_received_tsn) % SCTP_TSN_MODULO
-            if tsn == gap_next:
-                gaps[-1][1] = pos
-            else:
-                gaps.append([pos, pos])
-            gap_next = tsn_plus_one(tsn)
+        # Report as many Gap Ack Blocks as fit in a packet (RFC 9260 section 6.2),
+        # then as many duplicates.
+        gaps = [
+            (
+                (first - self._last_received_tsn) % SCTP_TSN_MODULO,
+                (last - self._last_received_tsn) % SCTP_TSN_MODULO,
+            )
+            for first, last in self._sack_ranges[:SACK_MAX_ENTRIES]
+        ]
 
         sack = SackChunk()
         sack.cumulative_tsn = self._last_received_tsn
         sack.advertised_rwnd = max(0, self._advertised_rwnd)
-        sack.duplicates = self._sack_duplicates[:]
-        sack.gaps = [tuple(x) for x in gaps]
+        sack.duplicates = self._sack_duplicates[: SACK_MAX_ENTRIES - len(gaps)]
+        sack.gaps = gaps
 
         await self._send_chunk(sack)
 
