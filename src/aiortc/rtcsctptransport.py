@@ -1925,6 +1925,10 @@ class RTCSctpTransport(EventEmitter):
         If `window_probe` is `True`, one chunk may exceed the peer's receive window
         when no data is outstanding.
         """
+        # The association may have closed since T3 expired.
+        if self._association_state == AssociationState.CLOSED:
+            return
+
         # send FORWARD TSN
         if self._forward_tsn_chunk is not None:
             await self._send_chunk(self._forward_tsn_chunk)
