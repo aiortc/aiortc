@@ -3,6 +3,28 @@ Changelog
 
 .. currentmodule:: aiortc
 
+1.18.1
+------
+
+RTP
+...
+
+ * Do not end remote tracks on an RTCP BYE, so that media is received again if
+   the sender resumes, for instance after a hold. Tracks still end when the
+   remote party stops the transceiver or closes the connection.
+ * Fix video decoding stopping for good after a sender which does not use RTX
+   sends padding.
+
+Data channels
+.............
+
+ * Limit the time and memory used to reassemble SCTP data, so that a peer can no
+   longer block the event loop or exhaust the memory of the process.
+ * Fix the loss of complete messages which followed an abandoned one, on ordered
+   data channels with a `maxRetransmits` or a `maxPacketLifeTime`.
+ * Respect the peer's SCTP receive window, and back off when retransmitting
+   data.
+
 1.18.0
 ------
 
