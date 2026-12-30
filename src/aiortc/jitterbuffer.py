@@ -1,6 +1,7 @@
 from abc import ABCMeta, abstractmethod
 from typing import Optional
 
+from .rtcrtpparameters import RTCRtpCodecParameters
 from .rtp import RtpPacket
 from .utils import uint16_add, uint16_gt
 
@@ -20,11 +21,13 @@ class JitterFrame:
         timestamp: int,
         is_keyframe: bool = False,
         has_start: bool = True,
+        codec: Optional[RTCRtpCodecParameters] = None,
     ) -> None:
         self.data = data
         self.timestamp = timestamp
         self.is_keyframe = is_keyframe
         self.has_start = has_start
+        self.codec = codec
 
 
 class JitterBuffer(metaclass=ABCMeta):
@@ -155,6 +158,7 @@ class JitterBuffer(metaclass=ABCMeta):
                         timestamp=packets[0].timestamp,
                         is_keyframe=any(x._is_keyframe for x in packets),
                         has_start=packets[0]._starts_frame,
+                        codec=packets[0]._codec,
                     )
                 )
             start = end

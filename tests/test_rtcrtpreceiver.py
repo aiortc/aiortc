@@ -797,6 +797,46 @@ class RTCRtpReceiverTest(CodecTestCase):
                 self.assertEqual(received.pts, packets[0].timestamp)
 
     @asynctest
+    async def test_rtp_codec_change(self) -> None:
+        async with create_receiver("video") as receiver:
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(
+                RTCRtpReceiveParameters(codecs=[H264_CODEC, VP8_CODEC])
+            )
+
+            # The H.264 frame has no marker bit, so the VP8 keyframe completes it.
+            packets: list[RtpPacket] = []
+            for codec, frame in zip(
+                [H264_CODEC, VP8_CODEC],
+                self.create_video_frames(width=640, height=480, count=2),
+            ):
+                payloads, timestamp = get_encoder(codec).encode(
+                    frame, config=ENCODER_CONFIG
+                )
+                for payload in payloads:
+                    packets.append(
+                        RtpPacket(
+                            payload_type=codec.payloadType,
+                            sequence_number=len(packets),
+                            ssrc=1234,
+                            timestamp=timestamp,
+                            payload=payload,
+                        )
+                    )
+            packets[-1].marker = 1
+            for packet in packets:
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # Each frame is decoded with its own codec.
+            for packet in [packets[0], packets[-1]]:
+                received = self.ensureIsInstance(
+                    await asyncio.wait_for(receiver.track.recv(), timeout=5),
+                    av.VideoFrame,
+                )
+                self.assertEqual(received.pts, packet.timestamp)
+
+    @asynctest
     async def test_rtp_padding_between_frames(self) -> None:
         async with create_receiver("video") as receiver:
             receiver._track = RemoteStreamTrack(kind="video")

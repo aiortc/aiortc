@@ -681,6 +681,7 @@ class RTCRtpReceiver:
             )
 
         # parse codec-specific information
+        packet._codec = codec
         try:
             if packet.payload:
                 packet._data, packet._starts_frame = depayload(codec, packet.payload)
@@ -718,7 +719,8 @@ class RTCRtpReceiver:
                 encoded_frame.timestamp = self.__timestamp_mapper.map(
                     encoded_frame.timestamp
                 )
-                self.__decoder_queue.put((codec, encoded_frame))
+                # The packet may belong to a later frame, which uses another codec.
+                self.__decoder_queue.put((encoded_frame.codec, encoded_frame))
 
         # Report the lost picture data to the sender (RFC 4585 section 6.3.1.1).
         if request_keyframe:
