@@ -65,6 +65,7 @@ SCTP_MAX_ASSOCIATION_RETRANS = 10
 SCTP_MAX_BURST = 4
 SCTP_MAX_INIT_RETRANS = 8
 SCTP_RTO_ALPHA = 1 / 8
+SCTP_RTO_BACKOFF_MAX = 3
 SCTP_RTO_BETA = 1 / 4
 SCTP_RTO_INITIAL = 3.0
 SCTP_RTO_MIN = 1
@@ -1871,6 +1872,9 @@ class RTCSctpTransport(EventEmitter):
     def _t3_expired(self) -> None:
         self._t3_handle = None
         self.__log_debug("x T3 expired")
+
+        # Back off until the next RTT measurement (RFC 9260 section 6.3.3).
+        self._rto = max(self._rto, min(self._rto * 2, SCTP_RTO_BACKOFF_MAX))
 
         # When probing a closed window, the probe is the only chunk outstanding, or
         # is about to be sent.
