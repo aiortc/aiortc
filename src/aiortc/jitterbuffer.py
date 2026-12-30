@@ -1,43 +1,55 @@
+from abc import ABCMeta, abstractmethod
 from typing import Optional
 
-from .mediastreams import VIDEO_CLOCK_RATE
+from .rtcrtpparameters import RTCRtpCodecParameters
 from .rtp import RtpPacket
-from .utils import uint16_add, uint32_add, uint32_gt
+from .utils import uint16_add, uint16_gt
+
+# How long to wait for a decodable frame while media is pending before a keyframe
+# is needed. Unless one is needed anyway, leave time to repeat a NACK.
+# libwebrtc also uses 200 ms if it needs a keyframe.
+FRAME_TIMEOUT = 0.5
+KEYFRAME_TIMEOUT = 0.2
 
 MAX_MISORDER = 100
 
-# Wait up to one second for a missing video packet. All video uses a 90 kHz
-# clock (RFC 7741 section 4.1, RFC 6184 section 5.1).
-MAX_VIDEO_WAIT = VIDEO_CLOCK_RATE
-
 
 class JitterFrame:
-    def __init__(self, data: bytes, timestamp: int) -> None:
+    def __init__(
+        self,
+        data: bytes,
+        timestamp: int,
+        is_keyframe: bool = False,
+        has_start: bool = True,
+        codec: Optional[RTCRtpCodecParameters] = None,
+    ) -> None:
         self.data = data
         self.timestamp = timestamp
+        self.is_keyframe = is_keyframe
+        self.has_start = has_start
+        self.codec = codec
 
 
-class JitterBuffer:
+class JitterBuffer(metaclass=ABCMeta):
     """
-    A jitter buffer, which puts the RTP packets of a stream back in order and
-    assembles them into frames.
+    Base class for jitter buffers, which put the RTP packets of a stream back in
+    order and assemble them into frames.
 
     :param capacity: The number of packets the buffer holds, a power of 2.
-    :param prefetch: The number of complete frames needed to release the oldest.
-    :param is_video: Whether the stream is video. Its frames end on the marker
-        bit, and dropping packets calls for a PLI.
     """
 
-    def __init__(
-        self, capacity: int, prefetch: int = 0, is_video: bool = False
-    ) -> None:
+    # Whether the marker bit flags the last packet of a frame.
+    _marker_ends_frame = False
+
+    def __init__(self, capacity: int) -> None:
         assert capacity & (capacity - 1) == 0, "capacity must be a power of 2"
         self._capacity = capacity
+        # The number of complete frames which were dropped.
+        self.frames_dropped = 0
+        # The number of complete frames to keep back.
+        self._keep = 0
         self._origin: Optional[int] = None
         self._packets: list[Optional[RtpPacket]] = [None for i in range(capacity)]
-        # A frame leaves once prefetch frames are complete, keeping the others back.
-        self._keep = max(prefetch - 1, 0)
-        self._is_video = is_video
 
     @property
     def capacity(self) -> int:
@@ -46,6 +58,7 @@ class JitterBuffer:
         """
         return self._capacity
 
+    @abstractmethod
     def add(
         self, packet: RtpPacket, retransmitted: bool = False
     ) -> tuple[bool, list[JitterFrame]]:
@@ -53,11 +66,20 @@ class JitterBuffer:
         Add a packet and release the frames it completes.
 
         Set `retransmitted` for a packet which arrived in a retransmission.
-        Returns whether a PLI should be sent because packets were dropped, and
-        the released frames in order.
+        Returns whether to request a keyframe because something was dropped, and the
+        frames which can be decoded in order.
+        """
+
+    def _insert(
+        self, packet: RtpPacket, retransmitted: bool
+    ) -> tuple[bool, list[JitterFrame]]:
+        """
+        Insert a packet and remove the frames it completes.
+
+        Returns whether packets were dropped, and the frames in order.
         """
         frames: list[JitterFrame] = []
-        pli_flag = False
+        dropped = False
         if self._origin is None:
             self._origin = packet.sequence_number
             delta = 0
@@ -75,10 +97,9 @@ class JitterBuffer:
                 self.remove(self.capacity)
                 self._origin = packet.sequence_number
                 delta = misorder = 0
-                if self._is_video:
-                    pli_flag = True
+                dropped = True
             else:
-                return pli_flag, []
+                return dropped, []
 
         if delta >= self.capacity:
             # Release the complete frames, including the ones kept back, then
@@ -89,60 +110,11 @@ class JitterBuffer:
                 excess = delta - self.capacity + 1
                 if self.smart_remove(excess):
                     self._origin = packet.sequence_number
-                if self._is_video:
-                    pli_flag = True
+                dropped = True
 
-        pos = packet.sequence_number % self._capacity
-        self._packets[pos] = packet
+        self._packets[packet.sequence_number % self._capacity] = packet
         frames += self._remove_frames(keep=self._keep)
-
-        # A packet which left the buffer has no missing packet before it.
-        if self._is_video and self._packets[pos] is packet:
-            gave_up, released = self.give_up(packet.timestamp)
-            pli_flag = pli_flag or gave_up
-            frames += released
-
-        return pli_flag, frames
-
-    def give_up(self, timestamp: int) -> tuple[bool, list[JitterFrame]]:
-        """
-        Give up on the missing video packets whose retransmission is overdue at
-        the given RTP timestamp, and release the frames which waited for them.
-
-        Returns whether a PLI should be sent because packets were dropped, and
-        the released frames in order.
-        """
-        frames: list[JitterFrame] = []
-        pli_flag = False
-        while (gap := self._find_overdue_gap(timestamp)) is not None:
-            # Remove the frame of the missing packet.
-            self.smart_remove(gap + 1)
-            pli_flag = True
-            frames += self._remove_frames(keep=self._keep)
-        return pli_flag, frames
-
-    def _find_overdue_gap(self, timestamp: int) -> Optional[int]:
-        """
-        Find the position of the first missing packet, if a packet is held after
-        it and the oldest packet held is more than `MAX_VIDEO_WAIT` old.
-        """
-        gap = None
-        oldest = None
-        for count in range(self._capacity):
-            packet = self._packets[(self._origin + count) % self._capacity]
-            if packet is None:
-                if gap is None:
-                    gap = count
-                continue
-            if oldest is None:
-                oldest = packet
-                if not uint32_gt(
-                    timestamp, uint32_add(oldest.timestamp, MAX_VIDEO_WAIT)
-                ):
-                    return None
-            if gap is not None:
-                return gap
-        return None
+        return dropped, frames
 
     def _remove_frames(self, keep: int) -> list[JitterFrame]:
         """
@@ -165,9 +137,7 @@ class JitterBuffer:
                 ends.append(count)
                 start = count
                 timestamp = packet.timestamp
-            if self._is_video and packet.marker:
-                # The marker bit flags the last packet of a video frame
-                # (RFC 7741 section 4.1, RFC 6184 section 5.1).
+            if self._marker_ends_frame and packet.marker:
                 ends.append(count + 1)
                 start = count + 1
 
@@ -182,7 +152,15 @@ class JitterBuffer:
             data = b"".join([x._data for x in packets])
             # Padding only fills its sequence number, it is not a frame.
             if data:
-                frames.append(JitterFrame(data=data, timestamp=packets[0].timestamp))
+                frames.append(
+                    JitterFrame(
+                        data=data,
+                        timestamp=packets[0].timestamp,
+                        is_keyframe=any(x._is_keyframe for x in packets),
+                        has_start=packets[0]._starts_frame,
+                        codec=packets[0]._codec,
+                    )
+                )
             start = end
         self.remove(start)
         return frames
@@ -217,3 +195,123 @@ class JitterBuffer:
             if i == self._capacity - 1:
                 return True
         return False
+
+
+class AudioJitterBuffer(JitterBuffer):
+    """
+    A jitter buffer for audio, which puts packets back in order and keeps a fixed
+    number of complete frames back.
+
+    :param capacity: The number of packets the buffer holds, a power of 2.
+    :param prefetch: The number of complete frames needed to release the oldest.
+    """
+
+    def __init__(self, capacity: int, prefetch: int = 0) -> None:
+        super().__init__(capacity)
+        self._keep = max(prefetch - 1, 0)
+
+    def add(
+        self, packet: RtpPacket, retransmitted: bool = False
+    ) -> tuple[bool, list[JitterFrame]]:
+        return False, self._insert(packet, retransmitted)[1]
+
+
+class VideoJitterBuffer(JitterBuffer):
+    """
+    A jitter buffer for video, which releases frames as soon as they are complete.
+
+    It only gives up on missing packets if a complete keyframe follows them. Frames
+    are dropped until a keyframe if they reference pictures the decoder lacks.
+
+    :param capacity: The number of packets the buffer holds, a power of 2.
+    """
+
+    # RFC 7741 section 4.1, RFC 6184 section 5.1.
+    _marker_ends_frame = True
+
+    def __init__(self, capacity: int) -> None:
+        super().__init__(capacity)
+        self.keyframe_required = True
+        # Since when media is pending without a decodable frame.
+        self._waiting_since: Optional[float] = None
+
+    def add(
+        self, packet: RtpPacket, retransmitted: bool = False
+    ) -> tuple[bool, list[JitterFrame]]:
+        dropped, frames = self._insert(packet, retransmitted)
+
+        # A complete keyframe does not need the missing packets before it.
+        if self._packets[packet.sequence_number % self._capacity] is packet:
+            start = self._find_keyframe(packet)
+            if start is not None:
+                # Frames between the missing packets are dropped below.
+                first = uint16_add(self._origin, start)
+                while uint16_gt(first, self._origin):
+                    dropped = True
+                    self.remove(1)
+                    frames += self._remove_frames(keep=0)
+
+        if dropped:
+            self.keyframe_required = True
+        released = []
+        for frame in frames:
+            if not frame.has_start:
+                self.keyframe_required = dropped = True
+            elif self.keyframe_required and not frame.is_keyframe:
+                self.frames_dropped += 1
+                dropped = True
+            else:
+                self.keyframe_required = False
+                released.append(frame)
+        if released:
+            self._waiting_since = None
+        return dropped and self.keyframe_required, released
+
+    def check_timeout(self, now: float) -> bool:
+        """
+        Update how long media is pending without a decodable frame, and return
+        whether to request a keyframe. This needs to be called regularly.
+        """
+        # A pause between frames is not a reason to need a keyframe, even if the
+        # sender fills it with padding.
+        if not self.keyframe_required and not any(
+            packet is not None and packet._data for packet in self._packets
+        ):
+            self._waiting_since = None
+            return False
+
+        if self._waiting_since is None:
+            self._waiting_since = now
+        timeout = KEYFRAME_TIMEOUT if self.keyframe_required else FRAME_TIMEOUT
+        return now - self._waiting_since >= timeout
+
+    def _find_keyframe(self, packet: RtpPacket) -> Optional[int]:
+        """
+        Find the position where the frame of a packet starts, if that frame is a
+        complete keyframe.
+        """
+        start = uint16_add(packet.sequence_number, -self._origin)
+        end = start + 1
+        while start > 0:
+            other = self._packets[(self._origin + start - 1) % self._capacity]
+            if other is None or other.timestamp != packet.timestamp:
+                break
+            start -= 1
+        while end < self._capacity:
+            other = self._packets[(self._origin + end) % self._capacity]
+            if other is None or other.timestamp != packet.timestamp:
+                break
+            end += 1
+
+        packets = [
+            self._packets[(self._origin + i) % self._capacity]
+            for i in range(start, end)
+        ]
+        # Padding may follow the packet with the marker bit.
+        if (
+            packets[0]._starts_frame
+            and any(x._is_keyframe for x in packets)
+            and any(x.marker for x in packets)
+        ):
+            return start
+        return None

@@ -188,12 +188,18 @@ class Vp8Test(CodecTestCase):
         self.assertTrue(len(payloads[0]) < MAX_PAYLOAD_SIZE)
         self.assertAlmostEqual(timestamp, 3000, delta=1)
 
+    def test_depayload_starts_frame(self) -> None:
+        self.assertEqual(vp8_depayload(b"\x10data"), (b"data", True))
+        # The rest of the first partition, then the start of another one.
+        self.assertEqual(vp8_depayload(b"\x00data"), (b"data", False))
+        self.assertEqual(vp8_depayload(b"\x11data"), (b"data", False))
+
     def test_is_keyframe(self) -> None:
         encoder = get_encoder(VP8_CODEC)
         for pts, keyframe in [(0, True), (3000, False)]:
             frame = self.create_video_frame(width=640, height=480, pts=pts)
             payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
-            data = b"".join(vp8_depayload(p) for p in payloads)
+            data = b"".join(vp8_depayload(p)[0] for p in payloads)
             self.assertEqual(vp8_is_keyframe(data), keyframe)
 
         self.assertFalse(vp8_is_keyframe(b"junk"))

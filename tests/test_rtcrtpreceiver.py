@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import av
 from aiortc.codecs import PCMU_CODEC, get_encoder
+from aiortc.codecs.base import EncoderConfig
 from aiortc.exceptions import InvalidStateError
 from aiortc.mediastreams import MediaStreamError
 from aiortc.rtcrtpparameters import (
@@ -61,6 +62,9 @@ from .utils import (
 
 OPUS_CODEC = RTCRtpCodecParameters(
     mimeType="audio/opus", clockRate=48000, channels=2, payloadType=96
+)
+H264_CODEC = RTCRtpCodecParameters(
+    mimeType="video/H264", clockRate=90000, payloadType=102
 )
 VP8_CODEC = RTCRtpCodecParameters(
     mimeType="video/VP8", clockRate=90000, payloadType=100
@@ -610,10 +614,8 @@ class RTCRtpReceiverTest(CodecTestCase):
                 for packet in packets[3:]:
                     await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
 
-            # Packet 1 is given up on.
-            self.assertEqual(pli, [1234])
-
-            # The frames which follow it are not decoded until the keyframe.
+            # The keyframe does not need packet 1, so there is no need for a PLI.
+            self.assertEqual(pli, [])
             for packet in [packets[0], packets[130]]:
                 frame = self.ensureIsInstance(
                     await receiver.track.recv(), av.VideoFrame
@@ -660,19 +662,8 @@ class RTCRtpReceiverTest(CodecTestCase):
                 for packet in [packets[0]] + packets[2:]:
                     await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
 
-            # Packet 1 is given up on after a second.
-            with patch("time.monotonic", return_value=0.9):
-                await receiver._retry_feedback()
-            [inbound_rtp] = stats_of_type(
-                await receiver.getStats(), RTCInboundRtpStreamStats
-            )
-            self.assertEqual(inbound_rtp.framesDropped, 0)
             with patch("time.monotonic", return_value=1.0):
                 await receiver._retry_feedback()
-            [inbound_rtp] = stats_of_type(
-                await receiver.getStats(), RTCInboundRtpStreamStats
-            )
-            self.assertEqual(inbound_rtp.framesDropped, 1)
 
             # The frames are decoded from the keyframe, so there is no need for a PLI.
             for packet in [packets[0], packets[3], packets[4]]:
@@ -701,14 +692,149 @@ class RTCRtpReceiverTest(CodecTestCase):
                 for packet in [packets[0], packets[2]]:
                     await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
 
-            # A PLI is sent when packet 1 is given up on. It is repeated every second
+            # A PLI is sent after 500 ms without a frame. It is repeated every second
             # until the sender has been silent for 5 seconds.
             for i in range(0, 80):
                 with patch("time.monotonic", return_value=i / 8):
                     await receiver._retry_feedback()
             self.assertEqual(
-                pli, [(1.125, 1234), (2.125, 1234), (3.125, 1234), (4.125, 1234)]
+                pli,
+                [(0.5, 1234), (1.5, 1234), (2.5, 1234), (3.5, 1234), (4.5, 1234)],
             )
+
+    @asynctest
+    async def test_rtp_silence_with_padding(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append((time.monotonic(), media_ssrc))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # The sender pauses after a complete frame, then only sends padding.
+            packets = create_rtp_video_packets(self, codec=VP8_CODEC, frames=3)
+            with patch("time.monotonic", return_value=0.0):
+                await receiver._handle_rtp_packet(packets[0], arrival_time_ms=0)
+            packets[1].payload = b""
+            packets[1].marker = 0
+            for i in range(0, 80):
+                with patch("time.monotonic", return_value=i / 8):
+                    packets[1].sequence_number = i + 1
+                    await receiver._handle_rtp_packet(packets[1], arrival_time_ms=0)
+                    await receiver._retry_feedback()
+            self.assertEqual(pli, [])
+
+            # A frame is lost before the next one, then padding follows again.
+            packets[2].sequence_number = 82
+            with patch("time.monotonic", return_value=10.0):
+                await receiver._handle_rtp_packet(packets[2], arrival_time_ms=0)
+            for i in range(80, 160):
+                with patch("time.monotonic", return_value=i / 8):
+                    packets[1].sequence_number = i + 3
+                    await receiver._handle_rtp_packet(packets[1], arrival_time_ms=0)
+                    await receiver._retry_feedback()
+            self.assertEqual(pli, [(10.5 + i, 1234) for i in range(5)])
+
+    @asynctest
+    async def test_rtp_lost_start_of_keyframe(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append(media_ssrc)
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[H264_CODEC]))
+
+            # Every frame is a keyframe, split into many packets.
+            encoder = get_encoder(H264_CODEC)
+            frames = []
+            seq = 0
+            for frame in self.create_video_frames(width=640, height=480, count=3):
+                payloads, timestamp = encoder.encode(
+                    frame,
+                    config=EncoderConfig(max_payload_size=100),
+                    force_keyframe=True,
+                )
+                self.assertGreater(len(payloads), 4)
+                packets = []
+                for payload in payloads:
+                    packet = RtpPacket(
+                        payload_type=H264_CODEC.payloadType,
+                        sequence_number=seq,
+                        ssrc=1234,
+                        timestamp=timestamp,
+                        payload=payload,
+                    )
+                    packets.append(packet)
+                    seq += 1
+                packets[-1].marker = 1
+                frames.append(packets)
+
+            # The parameter sets and the start of the second keyframe are lost.
+            with patch("time.monotonic", return_value=0.0):
+                for packet in frames[0] + frames[1][2:]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+                await receiver._retry_feedback()
+            self.assertEqual(pli, [])
+            with patch("time.monotonic", return_value=0.5):
+                await receiver._retry_feedback()
+            self.assertEqual(pli, [1234])
+
+            # Decoding resumes at the third keyframe.
+            for packet in frames[2]:
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+            for packets in [frames[0], frames[2]]:
+                received = self.ensureIsInstance(
+                    await receiver.track.recv(), av.VideoFrame
+                )
+                self.assertEqual(received.pts, packets[0].timestamp)
+
+    @asynctest
+    async def test_rtp_codec_change(self) -> None:
+        async with create_receiver("video") as receiver:
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(
+                RTCRtpReceiveParameters(codecs=[H264_CODEC, VP8_CODEC])
+            )
+
+            # The H.264 frame has no marker bit, so the VP8 keyframe completes it.
+            packets: list[RtpPacket] = []
+            for codec, frame in zip(
+                [H264_CODEC, VP8_CODEC],
+                self.create_video_frames(width=640, height=480, count=2),
+            ):
+                payloads, timestamp = get_encoder(codec).encode(
+                    frame, config=ENCODER_CONFIG
+                )
+                for payload in payloads:
+                    packets.append(
+                        RtpPacket(
+                            payload_type=codec.payloadType,
+                            sequence_number=len(packets),
+                            ssrc=1234,
+                            timestamp=timestamp,
+                            payload=payload,
+                        )
+                    )
+            packets[-1].marker = 1
+            for packet in packets:
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # Each frame is decoded with its own codec.
+            for packet in [packets[0], packets[-1]]:
+                received = self.ensureIsInstance(
+                    await asyncio.wait_for(receiver.track.recv(), timeout=5),
+                    av.VideoFrame,
+                )
+                self.assertEqual(received.pts, packet.timestamp)
 
     @asynctest
     async def test_rtp_padding_between_frames(self) -> None:
@@ -735,6 +861,39 @@ class RTCRtpReceiverTest(CodecTestCase):
                 frame = self.ensureIsInstance(
                     await asyncio.wait_for(receiver.track.recv(), timeout=5),
                     av.VideoFrame,
+                )
+                self.assertEqual(frame.pts, packet.timestamp)
+
+    @asynctest
+    async def test_rtp_loss_around_keyframe(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append((time.monotonic(), media_ssrc))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # Packets 1 and 3 are lost, before and after a keyframe.
+            packets = create_rtp_video_packets(
+                self, codec=VP8_CODEC, frames=6, keyframes=[2, 5]
+            )
+            with patch("time.monotonic", return_value=0.0):
+                for packet in [packets[0], packets[2], packets[4]]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+            for now in [0.0, 0.5, 0.9, 1.1]:
+                with patch("time.monotonic", return_value=now):
+                    await receiver._retry_feedback()
+            self.assertEqual(pli, [(0.5, 1234)])
+
+            # Packet 4 is not decoded, as it references packet 3.
+            await receiver._handle_rtp_packet(packets[5], arrival_time_ms=0)
+            for packet in [packets[0], packets[2], packets[5]]:
+                frame = self.ensureIsInstance(
+                    await receiver.track.recv(), av.VideoFrame
                 )
                 self.assertEqual(frame.pts, packet.timestamp)
 
@@ -776,15 +935,17 @@ class RTCRtpReceiverTest(CodecTestCase):
                 for packet in [packets[0], packets[3]]:
                     await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
 
-            # Only packet 2 is retransmitted, which is not a sign of new media.
+            with patch("time.monotonic", return_value=0.1):
+                await receiver._retry_feedback()
+
+            # Only packet 2 is retransmitted, which does not complete the frame.
             packet = wrap_rtx(
                 packets[2], payload_type=101, sequence_number=0, ssrc=2345
             )
             with patch("time.monotonic", return_value=0.5):
                 await receiver._handle_rtp_packet(packet, arrival_time_ms=500)
 
-            # Packet 1 is still given up on after a second.
-            with patch("time.monotonic", return_value=1.0):
+            with patch("time.monotonic", return_value=0.6):
                 await receiver._retry_feedback()
             self.assertEqual(pli, [1234])
 
@@ -882,11 +1043,11 @@ class RTCRtpReceiverTest(CodecTestCase):
             with patch("time.monotonic", return_value=0.75):
                 await receiver._handle_rtp_packet(packets[2], arrival_time_ms=750)
 
-            # The PLI is only repeated once the sender has been silent for a second.
-            for now in [1.0, 1.5, 1.75]:
+            # The PLI is repeated if the keyframe is not complete after 200 ms.
+            for now in [0.75, 1.0, 1.25, 1.5]:
                 with patch("time.monotonic", return_value=now):
                     await receiver._retry_feedback()
-            self.assertEqual(pli, [(0.0, 1234), (1.75, 1234)])
+            self.assertEqual(pli, [(0.0, 1234), (1.0, 1234)])
 
     @asynctest
     async def test_rtp_audio_decode_error(self) -> None:

@@ -312,13 +312,41 @@ class H264Test(CodecTestCase):
         self.assertEqual(packetize_packages[0][0] & 0x1F, 24)
         self.assertEqual(packetize_packages[1], packages[-1])
 
+    def test_depayload_starts_frame(self) -> None:
+        for payload, starts_frame in [
+            # SPS, PPS, SEI and AUD.
+            (b"\x67\x42", True),
+            (b"\x68\xce", True),
+            (b"\x06\x05", True),
+            (b"\x09\x10", True),
+            # The first slice of a picture, then a later one.
+            (b"\x65\x88", True),
+            (b"\x65\x40", False),
+            (b"\x41\x9a", True),
+            (b"\x41\x40", False),
+            # STAP-A with SPS and PPS, then with a later slice.
+            (b"\x78\x00\x02\x67\x42\x00\x02\x68\xce", True),
+            (b"\x78\x00\x02\x65\x40", False),
+            # FU-A with the start of the first slice, of a later one, and the rest.
+            (b"\x7c\x85\x88", True),
+            (b"\x7c\x85\x40", False),
+            (b"\x7c\x05\x88", False),
+            # Without any slice data.
+            (b"\x7c\x85", False),
+        ]:
+            with self.subTest(payload=payload):
+                self.assertEqual(h264_depayload(payload)[1], starts_frame)
+
     def test_is_keyframe(self) -> None:
         encoder = get_encoder(H264_CODEC)
         for pts, keyframe in [(0, True), (3000, False)]:
             frame = self.create_video_frame(width=640, height=480, pts=pts)
             payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
-            data = b"".join(h264_depayload(p) for p in payloads)
+            data = b"".join(h264_depayload(p)[0] for p in payloads)
             self.assertEqual(h264_is_keyframe(data), keyframe)
+
+        # The rest of a NAL unit is not mistaken for an IDR slice.
+        self.assertFalse(h264_is_keyframe(b"\x65\x88"))
 
     def test_frame_encoder(self) -> None:
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)

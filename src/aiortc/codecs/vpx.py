@@ -281,9 +281,10 @@ class Vp8Encoder(Encoder):
         return payloads
 
 
-def vp8_depayload(payload: bytes) -> bytes:
+def vp8_depayload(payload: bytes) -> tuple[bytes, bool]:
     descriptor, data = VpxPayloadDescriptor.parse(payload)
-    return data
+    # A frame starts with the first partition (RFC 7741 section 4.4).
+    return data, descriptor.partition_start == 1 and descriptor.partition_id == 0
 
 
 def vp8_is_keyframe(data: bytes) -> bool:

@@ -7,7 +7,7 @@ from typing import Any, Optional, Union
 
 from av import AudioFrame
 
-from .rtcrtpparameters import RTCRtpParameters
+from .rtcrtpparameters import RTCRtpCodecParameters, RTCRtpParameters
 from .utils import uint16_add
 
 # Used for NACK and retransmission, as many packets as the video jitter buffer holds.
@@ -749,8 +749,13 @@ class RtcpPacket:
 
 
 class RtpPacket:
-    # The depayloaded media data, set by the receiver for the jitter buffer.
+    # The codec and the depayloaded media data, set by the receiver for the jitter
+    # buffer.
+    _codec: Optional[RTCRtpCodecParameters] = None
     _data: bytes
+    # Whether the packet can start a frame, and whether it belongs to a keyframe.
+    _starts_frame: bool = True
+    _is_keyframe: bool = False
 
     def __init__(
         self,
