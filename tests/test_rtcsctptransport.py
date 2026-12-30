@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import itertools
+import math
 from collections.abc import AsyncGenerator, Generator
 from struct import pack
 from typing import TypeVar, cast
@@ -13,6 +14,8 @@ from aiortc.rtcsctptransport import (
     DATA_CHANNEL_ACK,
     DATA_CHANNEL_OPEN,
     LOCAL_MAX_MESSAGE_SIZE,
+    RECEIVE_CHUNK_OVERHEAD,
+    RECEIVE_WINDOW,
     RECONFIG_RESULT_IN_PROGRESS,
     RECONFIG_RESULT_SUCCESS_PERFORMED,
     REMOTE_DEFAULT_MAX_MESSAGE_SIZE,
@@ -546,7 +549,7 @@ class InboundReassemblyTest(TestCase):
 
         self.assertEqual(self.reassembly.prune(99), 0)
         self.add_chunks([first[1], second[0]])
-        self.assertEqual(self.reassembly.prune(101), 3)
+        self.assertEqual(self.reassembly.prune(101), 3 + RECEIVE_CHUNK_OVERHEAD)
         self.assertHeld([second[0]])
 
     def test_prune_message_in_progress(self) -> None:
@@ -559,17 +562,18 @@ class InboundReassemblyTest(TestCase):
 
         # The stream is reset, so they are pruned.
         self.assertEqual(self.reassembly.prune(101, reset_streams=[789]), 0)
-        self.assertEqual(self.reassembly.prune(101, reset_streams=[456]), 6)
+        size = 6 + 2 * RECEIVE_CHUNK_OVERHEAD
+        self.assertEqual(self.reassembly.prune(101, reset_streams=[456]), size)
         self.assertHeld()
 
         # A fragment before the TSN is missing, so they are pruned.
         self.add_chunks([chunks[0], chunks[2]])
-        self.assertEqual(self.reassembly.prune(102), 6)
+        self.assertEqual(self.reassembly.prune(102), size)
         self.assertHeld()
 
         # The first fragment is missing, so they are pruned.
         self.add_chunks(chunks[1:3])
-        self.assertEqual(self.reassembly.prune(102), 6)
+        self.assertEqual(self.reassembly.prune(102), size)
         self.assertHeld()
 
 
@@ -2321,6 +2325,107 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(received, [(456, 123, b"foo"), (456, 123, b"bar")])
 
     @asynctest
+    async def test_receive_data_window_full(self) -> None:
+        received = []
+
+        async def mock_receive(stream_id: int, pp_id: int, data: bytes) -> None:
+            received.append(data)
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._receive = mock_receive  # type: ignore
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_association_state(AssociationState.ESTABLISHED)
+
+            # Leave room for a single chunk.
+            advertised_rwnd = client._advertised_rwnd = 1
+
+            factory = ChunkFactory()
+            chunks = []
+            for data in [b"foo", b"bar", b"baz", b"qux"]:
+                chunks += factory.create([data])
+            await client._receive_chunk(chunks[2])
+            self.assertLess(client._advertised_rwnd, 0)
+
+            # Chunks before and after the one we hold are dropped.
+            for i in [1, 3]:
+                await client._receive_chunk(chunks[i])
+            self.assertTrue(client._sack_needed)
+            self.assertEqual(client._sack_ranges, [(3, 3)])
+            self.assertEqual(client._last_received_tsn, 0)
+            self.assertEqual(received, [])
+
+            # The next TSN is accepted.
+            await client._receive_chunk(chunks[0])
+            self.assertEqual(client._last_received_tsn, 1)
+            self.assertEqual(received, [b"foo"])
+
+            # A duplicate is still reported.
+            await client._receive_chunk(chunks[0])
+            self.assertEqual(client._sack_duplicates, [1])
+
+            # The chunks which were dropped are retransmitted.
+            await client._receive_chunk(chunks[1])
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd)
+            await client._receive_chunk(chunks[3])
+            self.assertEqual(received, [b"foo", b"bar", b"baz", b"qux"])
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd)
+
+    @asynctest
+    async def test_receive_data_window_full_gap(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._set_association_state(AssociationState.ESTABLISHED)
+
+            # Hold a chunk after a gap, then fill the gap with fragments.
+            factory = ChunkFactory()
+            chunks = factory.create([bytes(16000)] * 200)
+            await client._receive_chunk(chunks[-1])
+            for chunk in chunks:
+                await client._receive_chunk(chunk)
+                self.assertGreater(client._advertised_rwnd, -RECEIVE_WINDOW - 17000)
+                if client._association_state == AssociationState.CLOSED:
+                    break
+            self.assertLess(client._advertised_rwnd, -RECEIVE_WINDOW)
+            self.assertEqual([type(chunk) for chunk in sent], [AbortChunk])
+
+    @asynctest
+    async def test_receive_data_window_full_no_gap(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 0
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._set_association_state(AssociationState.ESTABLISHED)
+
+            # Fill the window with fragments of a message.
+            factory = ChunkFactory()
+            chunks = factory.create([bytes(16000)] * 100)
+            count = math.ceil(RECEIVE_WINDOW / (16000 + RECEIVE_CHUNK_OVERHEAD))
+            for chunk in chunks[:count]:
+                await client._receive_chunk(chunk)
+            self.assertLessEqual(client._advertised_rwnd, 0)
+
+            # A duplicate is ignored.
+            await client._receive_chunk(chunks[0])
+            self.assertEqual(client._association_state, AssociationState.ESTABLISHED)
+            self.assertEqual(sent, [])
+
+            # The message does not fit in the window.
+            await client._receive_chunk(chunks[count])
+            self.assertEqual(client._association_state, AssociationState.CLOSED)
+            self.assertEqual([type(chunk) for chunk in sent], [AbortChunk])
+
+    @asynctest
     async def test_receive_forward_tsn(self) -> None:
         received = []
 
@@ -2400,7 +2505,9 @@ class RTCSctpTransportTest(TestCase):
             factory = ChunkFactory(tsn=102)
             chunks = factory.create([b"foo", b"bar", b"baz"])
             await client._receive_chunk(chunks[2])
-            self.assertEqual(client._advertised_rwnd, advertised_rwnd - 3)
+            self.assertEqual(
+                client._advertised_rwnd, advertised_rwnd - 3 - RECEIVE_CHUNK_OVERHEAD
+            )
 
             # The other fragments are abandoned, so it is removed too.
             chunk = ForwardTsnChunk()
@@ -2618,6 +2725,14 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(verification_tag, 5678)
             assert isinstance(chunks[0], InitAckChunk)
             self.assertNotEqual(chunks[0].initiate_tag, client._local_verification_tag)
+            self.assertEqual(chunks[0].advertised_rwnd, RECEIVE_WINDOW)
+
+            # The receive window is exceeded, so it is advertised as 0.
+            client._advertised_rwnd = -1
+            await client._handle_data(serialize_packet(5000, 5000, 0, init))
+            _, _, _, chunks = parse_packet(sent[1])
+            assert isinstance(chunks[0], InitAckChunk)
+            self.assertEqual(chunks[0].advertised_rwnd, 0)
 
     @asynctest
     async def test_receive_cookie_echo_shutdown_ack_sent(self) -> None:
@@ -2765,7 +2880,9 @@ class RTCSctpTransportTest(TestCase):
             chunk.tsn = 1
             chunk.user_data = b"foo"
             await client._receive_chunk(chunk)
-            self.assertEqual(client._advertised_rwnd, advertised_rwnd - 3)
+            self.assertEqual(
+                client._advertised_rwnd, advertised_rwnd - 3 - RECEIVE_CHUNK_OVERHEAD
+            )
 
             # The reset discards the fragment and releases the receive window.
             request = StreamResetOutgoingParam(
@@ -2790,7 +2907,9 @@ class RTCSctpTransportTest(TestCase):
             chunk.tsn = 1
             chunk.user_data = b"foo"
             await client._receive_chunk(chunk)
-            self.assertEqual(client._advertised_rwnd, advertised_rwnd - 3)
+            self.assertEqual(
+                client._advertised_rwnd, advertised_rwnd - 3 - RECEIVE_CHUNK_OVERHEAD
+            )
 
             # The reset discards the message and releases the receive window.
             request = StreamResetOutgoingParam(
