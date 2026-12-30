@@ -1,7 +1,12 @@
 from typing import Optional
 from unittest import TestCase
 
-from aiortc.jitterbuffer import JitterBuffer, JitterFrame
+from aiortc.jitterbuffer import (
+    AudioJitterBuffer,
+    JitterBuffer,
+    JitterFrame,
+    VideoJitterBuffer,
+)
 from aiortc.rtp import RtpPacket
 
 
@@ -18,16 +23,16 @@ class JitterBufferTest(TestCase):
         self.assertEqual(found, expected)
 
     def test_create(self) -> None:
-        jbuffer = JitterBuffer(capacity=2)
+        jbuffer = AudioJitterBuffer(capacity=2)
         self.assertEqual(jbuffer._packets, [None, None])
         self.assertEqual(jbuffer._origin, None)
 
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
         self.assertEqual(jbuffer._packets, [None, None, None, None])
         self.assertEqual(jbuffer._origin, None)
 
     def test_add_ordered(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         self.assertFrames(frames, [])
@@ -54,7 +59,7 @@ class JitterBufferTest(TestCase):
         self.assertFalse(pli_flag)
 
     def test_add_unordered(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
         self.assertFrames(frames, [])
@@ -75,7 +80,7 @@ class JitterBufferTest(TestCase):
         self.assertFalse(pli_flag)
 
     def test_add_seq_too_low_drop(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2, timestamp=1234))
         self.assertFrames(frames, [])
@@ -90,7 +95,7 @@ class JitterBufferTest(TestCase):
         self.assertFalse(pli_flag)
 
     def test_add_seq_too_low_reset(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2000, timestamp=1234))
         self.assertFrames(frames, [])
@@ -108,7 +113,7 @@ class JitterBufferTest(TestCase):
         """
         Audio jitter buffer, a reset releases the frames kept back.
         """
-        jbuffer = JitterBuffer(capacity=16, prefetch=4)
+        jbuffer = AudioJitterBuffer(capacity=16, prefetch=4)
         for sequence_number in range(2000, 2005):
             packet = RtpPacket(
                 sequence_number=sequence_number, timestamp=sequence_number
@@ -128,7 +133,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, late retransmissions far behind are dropped.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
         for sequence_number in range(150):
             packet = RtpPacket(
                 sequence_number=sequence_number, timestamp=sequence_number, marker=1
@@ -155,7 +160,7 @@ class JitterBufferTest(TestCase):
         self.assertFalse(pli_flag)
 
     def test_add_seq_too_high_discard_one(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         self.assertEqual(jbuffer._origin, 0)
@@ -175,7 +180,7 @@ class JitterBufferTest(TestCase):
         self.assertPackets(jbuffer, [4, None, None, None])
 
     def test_add_seq_too_high_discard_one_v2(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         self.assertEqual(jbuffer._origin, 0)
@@ -192,7 +197,7 @@ class JitterBufferTest(TestCase):
         self.assertPackets(jbuffer, [4, None, None, 3])
 
     def test_add_seq_too_high_discard_four(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         self.assertEqual(jbuffer._origin, 0)
@@ -209,7 +214,7 @@ class JitterBufferTest(TestCase):
         self.assertPackets(jbuffer, [None, None, None, 7])
 
     def test_add_seq_too_high_discard_more(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         self.assertEqual(jbuffer._origin, 0)
@@ -229,7 +234,7 @@ class JitterBufferTest(TestCase):
         self.assertPackets(jbuffer, [8, None, None, None])
 
     def test_add_seq_too_high_reset(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         self.assertEqual(jbuffer._origin, 0)
@@ -240,7 +245,7 @@ class JitterBufferTest(TestCase):
         self.assertPackets(jbuffer, [3000, None, None, None])
 
     def test_remove(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
@@ -260,7 +265,7 @@ class JitterBufferTest(TestCase):
         self.assertPackets(jbuffer, [None, None, None, 3])
 
     def test_smart_remove(self) -> None:
-        jbuffer = JitterBuffer(capacity=4)
+        jbuffer = AudioJitterBuffer(capacity=4)
 
         jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
         jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
@@ -277,7 +282,7 @@ class JitterBufferTest(TestCase):
         """
         Audio jitter buffer.
         """
-        jbuffer = JitterBuffer(capacity=16, prefetch=4)
+        jbuffer = AudioJitterBuffer(capacity=16, prefetch=4)
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
@@ -313,7 +318,7 @@ class JitterBufferTest(TestCase):
         """
         Audio jitter buffer, the marker bit starts a talkspurt.
         """
-        jbuffer = JitterBuffer(capacity=16)
+        jbuffer = AudioJitterBuffer(capacity=16)
 
         packet = RtpPacket(sequence_number=0, timestamp=1234, marker=1)
         packet._data = b"0000"
@@ -329,7 +334,7 @@ class JitterBufferTest(TestCase):
         """
         Audio jitter buffer, a late packet completes several frames.
         """
-        jbuffer = JitterBuffer(capacity=16, prefetch=4)
+        jbuffer = AudioJitterBuffer(capacity=16, prefetch=4)
 
         for sequence_number in [0, 2, 3, 4, 5, 6]:
             packet = RtpPacket(
@@ -350,7 +355,7 @@ class JitterBufferTest(TestCase):
         """
         Audio jitter buffer, an overflow releases the frames kept back.
         """
-        jbuffer = JitterBuffer(capacity=16, prefetch=4)
+        jbuffer = AudioJitterBuffer(capacity=16, prefetch=4)
 
         for sequence_number in range(18):
             # Packet 6 is lost.
@@ -375,7 +380,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
@@ -401,7 +406,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, the marker bit ends a frame.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
@@ -424,7 +429,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, the marker bit ends a frame only without a gap.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
@@ -445,7 +450,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, a late packet completes several frames.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         packet = RtpPacket(sequence_number=0, timestamp=1234, marker=1)
         packet._data = b"0000"
@@ -473,7 +478,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, a complete keyframe does not wait for older packets.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         # Packet 1 is lost. The keyframe is packets 3 to 5, and arrives out of order.
         packets = [
@@ -513,7 +518,7 @@ class JitterBufferTest(TestCase):
         """
         for lost in [2, 3, 4]:
             with self.subTest(lost=lost):
-                jbuffer = JitterBuffer(capacity=128, is_video=True)
+                jbuffer = VideoJitterBuffer(capacity=128)
 
                 # The keyframe is packets 2 to 4, and packet 1 is lost too.
                 for sequence_number in [0, 2, 3, 4, 5]:
@@ -536,7 +541,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, a frame whose start is missing is dropped.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         # The stream starts in the middle of a frame.
         packet = RtpPacket(sequence_number=0, timestamp=0, marker=1)
@@ -557,7 +562,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer, an overflow does not release the end of a frame.
         """
-        jbuffer = JitterBuffer(capacity=4, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=4)
 
         # Packet 1 is lost, which starts the frame packet 2 ends.
         for sequence_number in [0, 2, 3]:
@@ -582,9 +587,8 @@ class JitterBufferTest(TestCase):
         """
         Padding does not leave a gap, and is not released as a frame.
         """
-        for is_video in [False, True]:
-            with self.subTest(is_video=is_video):
-                jbuffer = JitterBuffer(capacity=16, is_video=is_video)
+        for jbuffer in [AudioJitterBuffer(capacity=16), VideoJitterBuffer(capacity=16)]:
+            with self.subTest(jbuffer=jbuffer):
                 released = []
                 for sequence_number, timestamp, data in [
                     (0, 0, b"0000"),
@@ -606,7 +610,7 @@ class JitterBufferTest(TestCase):
                 self.assertEqual(jbuffer._origin, 4)
 
     def test_has_media(self) -> None:
-        jbuffer = JitterBuffer(capacity=4, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=4)
         self.assertFalse(jbuffer.has_media)
 
         # A packet which is only padding does not count.
@@ -624,7 +628,7 @@ class JitterBufferTest(TestCase):
         """
         Video jitter buffer.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        jbuffer = VideoJitterBuffer(capacity=128)
 
         pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2000, timestamp=1234))
         self.assertFrames(frames, [])

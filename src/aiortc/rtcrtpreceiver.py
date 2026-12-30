@@ -15,7 +15,12 @@ from av.frame import Frame
 from . import clock
 from .codecs import depayload, get_capabilities, get_decoder, is_keyframe, is_rtx
 from .exceptions import InvalidStateError
-from .jitterbuffer import JitterBuffer, JitterFrame
+from .jitterbuffer import (
+    AudioJitterBuffer,
+    JitterBuffer,
+    JitterFrame,
+    VideoJitterBuffer,
+)
 from .mediastreams import MediaStreamError, MediaStreamTrack
 from .rate import RemoteBitrateEstimator
 from .rtcdtlstransport import RTCDtlsTransport
@@ -357,11 +362,13 @@ class RTCRtpReceiver:
         self.__last_packet: Optional[tuple[int, float]] = None
         self.__last_pli: Optional[float] = None
         if kind == "audio":
-            self.__jitter_buffer = JitterBuffer(capacity=16, prefetch=4)
+            self.__jitter_buffer: JitterBuffer = AudioJitterBuffer(
+                capacity=16, prefetch=4
+            )
             self.__nack_generator = None
             self.__remote_bitrate_estimator = None
         else:
-            self.__jitter_buffer = JitterBuffer(capacity=512, is_video=True)
+            self.__jitter_buffer = VideoJitterBuffer(capacity=512)
             self.__nack_generator = NackGenerator()
             self.__remote_bitrate_estimator = RemoteBitrateEstimator()
         # Whether to send Receiver Reference Time Report Blocks to the remote end.
@@ -770,6 +777,7 @@ class RTCRtpReceiver:
             not self._enabled
             or self.__decoder_thread is None
             or self.__last_packet is None
+            or not isinstance(self.__jitter_buffer, VideoJitterBuffer)
         ):
             return
         media_ssrc, received_at = self.__last_packet
