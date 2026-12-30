@@ -96,12 +96,13 @@ async def client_standalone() -> AsyncGenerator[RTCSctpTransport, None]:
     async with dummy_dtls_transport_pair() as (_, client_transport):
         client = RTCSctpTransport(client_transport)
         assert client.is_server is False
+        client._association_state = AssociationState.ESTABLISHED
         client._remote_rwnd = 131072
 
         try:
             yield client
         finally:
-            await client.stop()
+            client._set_association_state(AssociationState.CLOSED)
 
 
 async def noop_init() -> None:
@@ -1922,6 +1923,7 @@ class RTCSctpTransportTest(TestCase):
             sent.append(chunk)
 
         async with client_standalone() as client:
+            client._association_state = AssociationState.CLOSED
             client._send_chunk = capture_send_chunk  # type: ignore
             init = InitChunk()
             init.initiate_tag = 1
@@ -4394,6 +4396,26 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(queued_tsns(client), [])
             self.assertEqual(client._advanced_peer_ack_tsn, 6)
             self.assertEqual([type(chunk) for chunk in sent], [ForwardTsnChunk])
+
+    @asynctest
+    async def test_t3_expired_association_closed(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._send_chunk = capture_send_chunk  # type: ignore
+            await client._send(123, 456, b"M")
+            self.assertEqual(len(sent), 1)
+
+            # The association closes right after T3 expires, so the chunk is not
+            # sent again.
+            client._t3_expired()
+            client._set_association_state(AssociationState.CLOSED)
+            await asyncio.sleep(0)
+            self.assertEqual(len(sent), 1)
+            self.assertIsNone(client._t3_handle)
 
     @asynctest
     async def test_t3_expired_forward_tsn_lost(self) -> None:
