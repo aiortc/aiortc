@@ -586,6 +586,33 @@ class JitterBufferTest(TestCase):
         self.assertFrames(frames, [(b"0000", 0)])
         self.assertFalse(pli_flag)
 
+    def test_remove_padding(self) -> None:
+        """
+        Padding does not leave a gap, and is not released as a frame.
+        """
+        for is_video in [False, True]:
+            with self.subTest(is_video=is_video):
+                jbuffer = JitterBuffer(capacity=16, is_video=is_video)
+                released = []
+                for sequence_number, timestamp, data in [
+                    (0, 0, b"0000"),
+                    (1, 0, b""),
+                    (2, 960, b""),
+                    (3, 1920, b"0003"),
+                    (4, 2880, b"0004"),
+                ]:
+                    packet = RtpPacket(
+                        sequence_number=sequence_number,
+                        timestamp=timestamp,
+                        marker=int(sequence_number == 0),
+                    )
+                    packet._data = data
+                    pli_flag, frames = jbuffer.add(packet)
+                    self.assertFalse(pli_flag)
+                    released += [(x.data, x.timestamp) for x in frames]
+                self.assertEqual(released, [(b"0000", 0), (b"0003", 1920)])
+                self.assertEqual(jbuffer._origin, 4)
+
     def test_pli_flag(self) -> None:
         """
         Video jitter buffer.
