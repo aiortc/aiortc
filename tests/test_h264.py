@@ -346,6 +346,8 @@ class H264Test(CodecTestCase):
         self.assertFalse(h264_is_keyframe(start_code + non_idr_slice))
         # A truncated IDR slice has no complete slice header.
         self.assertFalse(h264_is_keyframe(start_code + bytes([0x65])))
+        # A frame which only carries parameter sets has no slice at all.
+        self.assertFalse(h264_is_keyframe(start_code + sps))
 
     def test_frame_encoder(self) -> None:
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)

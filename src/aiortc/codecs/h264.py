@@ -24,6 +24,8 @@ NAL_TYPE_FU_A = 28
 NAL_TYPE_IDR = 5
 NAL_TYPE_STAP_A = 24
 
+START_CODE = bytes([0, 0, 0, 1])
+
 NAL_HEADER_SIZE = 1
 FU_A_HEADER_SIZE = 2
 LENGTH_FIELD_SIZE = 2
@@ -68,7 +70,7 @@ class H264PayloadDescriptor:
 
         if nal_type in range(1, 24):
             # single NAL unit
-            output = bytes([0, 0, 0, 1]) + data
+            output = START_CODE + data
             obj = cls(first_fragment=True)
         elif nal_type == NAL_TYPE_FU_A:
             # fragmentation unit
@@ -78,7 +80,7 @@ class H264PayloadDescriptor:
 
             if first_fragment:
                 original_nal_header = bytes([f_nri | original_nal_type])
-                output += bytes([0, 0, 0, 1])
+                output += START_CODE
                 output += original_nal_header
             output += data[pos:]
 
@@ -100,7 +102,7 @@ class H264PayloadDescriptor:
             offsets.append(len(data) + LENGTH_FIELD_SIZE)
             for start, end in pairwise(offsets):
                 end -= LENGTH_FIELD_SIZE
-                output += bytes([0, 0, 0, 1])
+                output += START_CODE
                 output += data[start:end]
 
             obj = cls(first_fragment=True)
@@ -323,13 +325,12 @@ def h264_depayload(payload: bytes) -> bytes:
 
 
 def h264_is_keyframe(data: bytes) -> bool:
-    start_code = bytes([0, 0, 0, 1])
-    if not data.startswith(start_code):
+    if not data.startswith(START_CODE):
         # The frame does not start at a NAL unit boundary, so its first slice
         # was lost or the data starts mid-slice.
         return False
 
-    for nalu in data.split(start_code):
+    for nalu in data.split(START_CODE):
         if not nalu:
             continue
         nal_type = nalu[0] & 0x1F
