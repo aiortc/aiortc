@@ -2,7 +2,7 @@ from abc import ABCMeta, abstractmethod
 from typing import Optional
 
 from .rtp import RtpPacket
-from .utils import uint16_add
+from .utils import uint16_add, uint16_gt
 
 MAX_MISORDER = 100
 
@@ -35,6 +35,8 @@ class JitterBuffer(metaclass=ABCMeta):
     def __init__(self, capacity: int) -> None:
         assert capacity & (capacity - 1) == 0, "capacity must be a power of 2"
         self._capacity = capacity
+        # The number of complete frames which were dropped.
+        self.frames_dropped = 0
         # The number of complete frames to keep back.
         self._keep = 0
         self._origin: Optional[int] = None
@@ -55,8 +57,8 @@ class JitterBuffer(metaclass=ABCMeta):
         Add a packet and release the frames it completes.
 
         Set `retransmitted` for a packet which arrived in a retransmission.
-        Returns whether a PLI should be sent because packets were dropped, and
-        the released frames in order.
+        Returns whether to request a keyframe because something was dropped, and the
+        frames which can be decoded in order.
         """
 
     def _insert(
@@ -208,26 +210,48 @@ class VideoJitterBuffer(JitterBuffer):
     """
     A jitter buffer for video, which releases frames as soon as they are complete.
 
-    It only gives up on missing packets if a complete keyframe follows them.
+    It only gives up on missing packets if a complete keyframe follows them. Frames
+    are dropped until a keyframe if they reference pictures the decoder lacks.
+
+    :param capacity: The number of packets the buffer holds, a power of 2.
     """
 
     # RFC 7741 section 4.1, RFC 6184 section 5.1.
     _marker_ends_frame = True
 
+    def __init__(self, capacity: int) -> None:
+        super().__init__(capacity)
+        self.keyframe_required = True
+
     def add(
         self, packet: RtpPacket, retransmitted: bool = False
     ) -> tuple[bool, list[JitterFrame]]:
-        pli_flag, frames = self._insert(packet, retransmitted)
+        dropped, frames = self._insert(packet, retransmitted)
 
         # A complete keyframe does not need the missing packets before it.
         if self._packets[packet.sequence_number % self._capacity] is packet:
             start = self._find_keyframe(packet)
             if start is not None:
-                self.remove(start)
-                frames += self._remove_frames(keep=0)
+                # Frames between the missing packets are dropped below.
+                first = uint16_add(self._origin, start)
+                while uint16_gt(first, self._origin):
+                    dropped = True
+                    self.remove(1)
+                    frames += self._remove_frames(keep=0)
 
-        released = [frame for frame in frames if frame.has_start]
-        return pli_flag or len(released) < len(frames), released
+        if dropped:
+            self.keyframe_required = True
+        released = []
+        for frame in frames:
+            if not frame.has_start:
+                self.keyframe_required = dropped = True
+            elif self.keyframe_required and not frame.is_keyframe:
+                self.frames_dropped += 1
+                dropped = True
+            else:
+                self.keyframe_required = False
+                released.append(frame)
+        return dropped and self.keyframe_required, released
 
     @property
     def has_media(self) -> bool:

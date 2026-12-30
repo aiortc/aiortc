@@ -15,12 +15,7 @@ from av.frame import Frame
 from . import clock
 from .codecs import depayload, get_capabilities, get_decoder, is_keyframe, is_rtx
 from .exceptions import InvalidStateError
-from .jitterbuffer import (
-    AudioJitterBuffer,
-    JitterBuffer,
-    JitterFrame,
-    VideoJitterBuffer,
-)
+from .jitterbuffer import AudioJitterBuffer, JitterBuffer, VideoJitterBuffer
 from .mediastreams import MediaStreamError, MediaStreamTrack
 from .rate import RemoteBitrateEstimator
 from .rtcdtlstransport import RTCDtlsTransport
@@ -356,7 +351,6 @@ class RTCRtpReceiver:
         self.__decoder_queue: queue.Queue = queue.Queue()
         self.__decoder_thread: Optional[threading.Thread] = None
         self.__feedback_task: Optional[asyncio.Future[None]] = None
-        self.__keyframe_required = kind == "video"
         self.__kind = kind
         # The SSRC and arrival of the last media packet, except retransmissions.
         self.__last_packet: Optional[tuple[int, float]] = None
@@ -558,57 +552,6 @@ class RTCRtpReceiver:
     def _handle_disconnect(self) -> None:
         self.__stop_decoder()
 
-    async def _handle_encoded_frames(
-        self,
-        codec: RTCRtpCodecParameters,
-        media_ssrc: int,
-        encoded_frames: list[JitterFrame],
-        pli_flag: bool,
-    ) -> None:
-        """
-        Decode the frames released by the jitter buffer, and send a PLI if needed.
-        """
-        # Check if a PLI should be sent.
-        if self.__decoder_error.is_set():
-            self.__decoder_error.clear()
-            if self.__kind == "video":
-                # Report the lost picture data to the sender (RFC 4585 section 6.3.1.1).
-                pli_flag = True
-        if pli_flag:
-            self.__keyframe_required = True
-
-        # Until a keyframe arrives, frames reference pictures the decoder lacks.
-        if self.__keyframe_required:
-            dropped = 0
-            for encoded_frame in encoded_frames:
-                if is_keyframe(codec, encoded_frame.data):
-                    self.__keyframe_required = False
-                    break
-                dropped += 1
-            if dropped:
-                encoded_frames = encoded_frames[dropped:]
-                pli_flag = True
-                stream = self.__remote_streams.get(media_ssrc)
-                if stream is not None:
-                    stream.frames_dropped += dropped
-
-        # Decode the complete encoded frames. This comes before anything is
-        # awaited, so that frames are queued in order.
-        if self.__decoder_thread:
-            for encoded_frame in encoded_frames:
-                encoded_frame.timestamp = self.__timestamp_mapper.map(
-                    encoded_frame.timestamp
-                )
-                self.__decoder_queue.put((codec, encoded_frame))
-        if encoded_frames:
-            self.__waiting_since = None
-
-        if pli_flag and self.__keyframe_required:
-            now = time.monotonic()
-            if self.__last_pli is None or now - self.__last_pli >= PLI_INTERVAL:
-                self.__last_pli = now
-                await self._send_rtcp_pli(media_ssrc)
-
     async def _handle_rtcp_packet(self, packet: AnyRtcpPacket) -> None:
         self.__log_debug("< %s", packet)
 
@@ -760,13 +703,39 @@ class RTCRtpReceiver:
         if packet._data and not retransmitted:
             self.__last_packet = (packet.ssrc, time.monotonic())
 
+        if self.__decoder_error.is_set():
+            self.__decoder_error.clear()
+            if isinstance(self.__jitter_buffer, VideoJitterBuffer):
+                self.__jitter_buffer.keyframe_required = True
+
         # Try to re-assemble encoded frames.
-        pli_flag, encoded_frames = self.__jitter_buffer.add(
+        frames_dropped = self.__jitter_buffer.frames_dropped
+        request_keyframe, encoded_frames = self.__jitter_buffer.add(
             packet, retransmitted=retransmitted
         )
-        await self._handle_encoded_frames(
-            codec, packet.ssrc, encoded_frames, pli_flag=pli_flag
-        )
+        stream = self.__remote_streams.get(packet.ssrc)
+        if stream is not None:
+            stream.frames_dropped += (
+                self.__jitter_buffer.frames_dropped - frames_dropped
+            )
+
+        # Decode the encoded frames. This comes before anything is awaited, so that
+        # frames are queued in order.
+        if self.__decoder_thread:
+            for encoded_frame in encoded_frames:
+                encoded_frame.timestamp = self.__timestamp_mapper.map(
+                    encoded_frame.timestamp
+                )
+                self.__decoder_queue.put((codec, encoded_frame))
+        if encoded_frames:
+            self.__waiting_since = None
+
+        # Report the lost picture data to the sender (RFC 4585 section 6.3.1.1).
+        if request_keyframe:
+            now = time.monotonic()
+            if self.__last_pli is None or now - self.__last_pli >= PLI_INTERVAL:
+                self.__last_pli = now
+                await self._send_rtcp_pli(packet.ssrc)
 
     async def _retry_feedback(self) -> None:
         """
@@ -790,7 +759,10 @@ class RTCRtpReceiver:
             )
 
         # A pause between frames is not a reason to send a PLI.
-        if not self.__keyframe_required and not self.__jitter_buffer.has_media:
+        if (
+            not self.__jitter_buffer.keyframe_required
+            and not self.__jitter_buffer.has_media
+        ):
             self.__waiting_since = None
             return
         if self.__waiting_since is None:
@@ -798,7 +770,11 @@ class RTCRtpReceiver:
 
         # Leave the keyframe some time to arrive before repeating a PLI, and stop if
         # the sender is gone.
-        timeout = KEYFRAME_TIMEOUT if self.__keyframe_required else FRAME_TIMEOUT
+        timeout = (
+            KEYFRAME_TIMEOUT
+            if self.__jitter_buffer.keyframe_required
+            else FRAME_TIMEOUT
+        )
         if (
             now - self.__waiting_since >= timeout
             and (self.__last_pli is None or now - self.__last_pli >= PLI_RETRY_INTERVAL)

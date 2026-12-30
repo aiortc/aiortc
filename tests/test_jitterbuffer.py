@@ -34,80 +34,102 @@ class JitterBufferTest(TestCase):
     def test_add_ordered(self) -> None:
         jbuffer = AudioJitterBuffer(capacity=4)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=0, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=0, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [0, None, None, None])
         self.assertEqual(jbuffer._origin, 0)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=1, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [0, 1, None, None])
         self.assertEqual(jbuffer._origin, 0)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=2, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [0, 1, 2, None])
         self.assertEqual(jbuffer._origin, 0)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=3, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=3, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [0, 1, 2, 3])
         self.assertEqual(jbuffer._origin, 0)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_add_unordered(self) -> None:
         jbuffer = AudioJitterBuffer(capacity=4)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=1, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [None, 1, None, None])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=3, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=3, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [None, 1, None, 3])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=2, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [None, 1, 2, 3])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_add_seq_too_low_drop(self) -> None:
         jbuffer = AudioJitterBuffer(capacity=4)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=2, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [None, None, 2, None])
         self.assertEqual(jbuffer._origin, 2)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=1, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [None, None, 2, None])
         self.assertEqual(jbuffer._origin, 2)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_add_seq_too_low_reset(self) -> None:
         jbuffer = AudioJitterBuffer(capacity=4)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2000, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=2000, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [2000, None, None, None])
         self.assertEqual(jbuffer._origin, 2000)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=1, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertPackets(jbuffer, [None, 1, None, None])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_add_seq_too_low_reset_prefetch(self) -> None:
         """
@@ -119,15 +141,15 @@ class JitterBufferTest(TestCase):
                 sequence_number=sequence_number, timestamp=sequence_number
             )
             packet._data = b"%04d" % sequence_number
-            pli_flag, frames = jbuffer.add(packet)
+            request_keyframe, frames = jbuffer.add(packet)
         self.assertEqual(jbuffer._origin, 2001)
 
         packet = RtpPacket(sequence_number=1, timestamp=1)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"2001", 2001), (b"2002", 2002), (b"2003", 2003)])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_add_seq_too_low_retransmitted(self) -> None:
         """
@@ -139,6 +161,7 @@ class JitterBufferTest(TestCase):
                 sequence_number=sequence_number, timestamp=sequence_number, marker=1
             )
             packet._data = b"%04d" % sequence_number
+            packet._is_keyframe = sequence_number == 0
             jbuffer.add(packet)
         self.assertEqual(jbuffer._origin, 150)
 
@@ -148,16 +171,16 @@ class JitterBufferTest(TestCase):
                 sequence_number=sequence_number, timestamp=sequence_number, marker=1
             )
             packet._data = b"%04d" % sequence_number
-            pli_flag, frames = jbuffer.add(packet, retransmitted=True)
+            request_keyframe, frames = jbuffer.add(packet, retransmitted=True)
             self.assertFrames(frames, [])
             self.assertEqual(jbuffer._origin, 150)
-            self.assertFalse(pli_flag)
+            self.assertFalse(request_keyframe)
 
         packet = RtpPacket(sequence_number=150, timestamp=150, marker=1)
         packet._data = b"0150"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0150", 150)])
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_add_seq_too_high_discard_one(self) -> None:
         jbuffer = AudioJitterBuffer(capacity=4)
@@ -286,32 +309,32 @@ class JitterBufferTest(TestCase):
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=1, timestamp=1235)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=2, timestamp=1236)
         packet._data = b"0002"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=3, timestamp=1237)
         packet._data = b"0003"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=4, timestamp=1238)
         packet._data = b"0003"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0000", 1234)])
 
         packet = RtpPacket(sequence_number=5, timestamp=1239)
         packet._data = b"0004"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0001", 1235)])
 
     def test_remove_audio_frame_marker(self) -> None:
@@ -322,12 +345,12 @@ class JitterBufferTest(TestCase):
 
         packet = RtpPacket(sequence_number=0, timestamp=1234, marker=1)
         packet._data = b"0000"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=1, timestamp=1235)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0000", 1234)])
 
     def test_remove_audio_frames(self) -> None:
@@ -341,13 +364,13 @@ class JitterBufferTest(TestCase):
                 sequence_number=sequence_number, timestamp=1234 + sequence_number
             )
             packet._data = b"%04d" % sequence_number
-            pli_flag, frames = jbuffer.add(packet)
+            request_keyframe, frames = jbuffer.add(packet)
             self.assertFrames(frames, [])
 
         # All but the last 3 complete frames leave the buffer.
         packet = RtpPacket(sequence_number=1, timestamp=1235)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0000", 1234), (b"0001", 1235), (b"0002", 1236)])
         self.assertEqual(jbuffer._origin, 3)
 
@@ -365,16 +388,16 @@ class JitterBufferTest(TestCase):
                 sequence_number=sequence_number, timestamp=sequence_number
             )
             packet._data = b"%04d" % sequence_number
-            pli_flag, frames = jbuffer.add(packet)
+            request_keyframe, frames = jbuffer.add(packet)
         self.assertEqual(jbuffer._origin, 2)
 
         # The complete frames leave the buffer to make room.
         packet = RtpPacket(sequence_number=18, timestamp=18)
         packet._data = b"0018"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0002", 2), (b"0003", 3), (b"0004", 4)])
         self.assertEqual(jbuffer._origin, 5)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_remove_video_frame(self) -> None:
         """
@@ -384,22 +407,23 @@ class JitterBufferTest(TestCase):
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
-        pli_flag, frames = jbuffer.add(packet)
+        packet._is_keyframe = True
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=1, timestamp=1234)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=2, timestamp=1234)
         packet._data = b"0002"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=3, timestamp=1235)
         packet._data = b"0003"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"000000010002", 1234)])
 
     def test_remove_video_frame_marker(self) -> None:
@@ -410,18 +434,19 @@ class JitterBufferTest(TestCase):
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
-        pli_flag, frames = jbuffer.add(packet)
+        packet._is_keyframe = True
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=1, timestamp=1234, marker=1)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"00000001", 1234)])
         self.assertEqual(jbuffer._origin, 2)
 
         packet = RtpPacket(sequence_number=2, timestamp=1235, marker=1)
         packet._data = b"0002"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0002", 1235)])
         self.assertEqual(jbuffer._origin, 3)
 
@@ -433,17 +458,18 @@ class JitterBufferTest(TestCase):
 
         packet = RtpPacket(sequence_number=0, timestamp=1234)
         packet._data = b"0000"
-        pli_flag, frames = jbuffer.add(packet)
+        packet._is_keyframe = True
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=2, timestamp=1234, marker=1)
         packet._data = b"0002"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
 
         packet = RtpPacket(sequence_number=1, timestamp=1234)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"000000010002", 1234)])
 
     def test_remove_video_frames(self) -> None:
@@ -454,7 +480,8 @@ class JitterBufferTest(TestCase):
 
         packet = RtpPacket(sequence_number=0, timestamp=1234, marker=1)
         packet._data = b"0000"
-        pli_flag, frames = jbuffer.add(packet)
+        packet._is_keyframe = True
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0000", 1234)])
 
         for sequence_number in [2, 3]:
@@ -464,13 +491,13 @@ class JitterBufferTest(TestCase):
                 marker=1,
             )
             packet._data = b"%04d" % sequence_number
-            pli_flag, frames = jbuffer.add(packet)
+            request_keyframe, frames = jbuffer.add(packet)
             self.assertFrames(frames, [])
 
         # All the complete frames leave the buffer.
         packet = RtpPacket(sequence_number=1, timestamp=1235, marker=1)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0001", 1235), (b"0002", 1236), (b"0003", 1237)])
         self.assertEqual(jbuffer._origin, 4)
 
@@ -489,14 +516,15 @@ class JitterBufferTest(TestCase):
             RtpPacket(sequence_number=3, timestamp=6000),
             RtpPacket(sequence_number=4, timestamp=6000),
         ]
+        packets[0]._is_keyframe = True
         packets[4]._is_keyframe = True
         packets[5]._starts_frame = False
         packets[3]._starts_frame = False
         released = []
         for packet in packets:
             packet._data = b"%04d" % packet.sequence_number
-            pli_flag, frames = jbuffer.add(packet)
-            self.assertFalse(pli_flag)
+            request_keyframe, frames = jbuffer.add(packet)
+            self.assertFalse(request_keyframe)
             released.append([(x.data, x.timestamp) for x in frames])
 
         self.assertEqual(
@@ -530,10 +558,10 @@ class JitterBufferTest(TestCase):
                         marker=int(sequence_number in [0, 4, 5]),
                     )
                     packet._data = b"%04d" % sequence_number
-                    packet._is_keyframe = sequence_number in [2, 3, 4]
+                    packet._is_keyframe = sequence_number in [0, 2, 3, 4]
                     packet._starts_frame = sequence_number in [0, 2, 5]
-                    pli_flag, frames = jbuffer.add(packet)
-                    self.assertFalse(pli_flag)
+                    request_keyframe, frames = jbuffer.add(packet)
+                    self.assertFalse(request_keyframe)
                     self.assertEqual(len(frames), int(sequence_number == 0))
                 self.assertEqual(jbuffer._origin, 1)
 
@@ -547,16 +575,17 @@ class JitterBufferTest(TestCase):
         packet = RtpPacket(sequence_number=0, timestamp=0, marker=1)
         packet._data = b"0000"
         packet._starts_frame = False
-        pli_flag, frames = jbuffer.add(packet)
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
-        self.assertTrue(pli_flag)
+        self.assertTrue(request_keyframe)
         self.assertEqual(jbuffer._origin, 1)
 
         packet = RtpPacket(sequence_number=1, timestamp=3000, marker=1)
         packet._data = b"0001"
-        pli_flag, frames = jbuffer.add(packet)
+        packet._is_keyframe = True
+        request_keyframe, frames = jbuffer.add(packet)
         self.assertFrames(frames, [(b"0001", 3000)])
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
     def test_remove_video_frame_without_start_overflow(self) -> None:
         """
@@ -573,15 +602,16 @@ class JitterBufferTest(TestCase):
             )
             packet._data = b"%04d" % sequence_number
             packet._starts_frame = sequence_number != 2
-            pli_flag, frames = jbuffer.add(packet)
+            request_keyframe, frames = jbuffer.add(packet)
             self.assertFrames(frames, [])
-            self.assertFalse(pli_flag)
+            self.assertFalse(request_keyframe)
 
         packet = RtpPacket(sequence_number=5, timestamp=15000, marker=1)
         packet._data = b"0005"
-        pli_flag, frames = jbuffer.add(packet)
-        self.assertFrames(frames, [(b"0003", 9000)])
-        self.assertTrue(pli_flag)
+        request_keyframe, frames = jbuffer.add(packet)
+        self.assertFrames(frames, [])
+        self.assertTrue(request_keyframe)
+        self.assertEqual(jbuffer.frames_dropped, 1)
 
     def test_remove_padding(self) -> None:
         """
@@ -603,11 +633,36 @@ class JitterBufferTest(TestCase):
                         marker=int(sequence_number == 0),
                     )
                     packet._data = data
-                    pli_flag, frames = jbuffer.add(packet)
-                    self.assertFalse(pli_flag)
+                    packet._is_keyframe = sequence_number == 0
+                    request_keyframe, frames = jbuffer.add(packet)
+                    self.assertFalse(request_keyframe)
                     released += [(x.data, x.timestamp) for x in frames]
                 self.assertEqual(released, [(b"0000", 0), (b"0003", 1920)])
                 self.assertEqual(jbuffer._origin, 4)
+
+    def test_remove_video_frames_until_keyframe(self) -> None:
+        """
+        Video jitter buffer, frames are dropped until a keyframe.
+        """
+        jbuffer = VideoJitterBuffer(capacity=16)
+
+        released = []
+        for sequence_number in range(6):
+            # The decoder reports an error after the fourth frame.
+            if sequence_number == 4:
+                jbuffer.keyframe_required = True
+            packet = RtpPacket(
+                sequence_number=sequence_number,
+                timestamp=sequence_number * 3000,
+                marker=1,
+            )
+            packet._data = b"%04d" % sequence_number
+            packet._is_keyframe = sequence_number in [2, 5]
+            request_keyframe, frames = jbuffer.add(packet)
+            self.assertEqual(request_keyframe, sequence_number in [0, 1, 4])
+            released += [x.data for x in frames]
+        self.assertEqual(released, [b"0002", b"0003", b"0005"])
+        self.assertEqual(jbuffer.frames_dropped, 3)
 
     def test_has_media(self) -> None:
         jbuffer = VideoJitterBuffer(capacity=4)
@@ -624,36 +679,74 @@ class JitterBufferTest(TestCase):
         jbuffer.add(packet)
         self.assertTrue(jbuffer.has_media)
 
-    def test_pli_flag(self) -> None:
+    def test_remove_video_frames_before_keyframe(self) -> None:
+        """
+        Video jitter buffer, complete frames skipped for a keyframe are counted.
+        """
+        jbuffer = VideoJitterBuffer(capacity=16)
+
+        # Packet 1 is lost, and packet 5 in the middle of a frame.
+        released = []
+        for sequence_number, timestamp, marker in [
+            (0, 0, 1),
+            (2, 6000, 1),
+            (3, 9000, 1),
+            (4, 12000, 0),
+            (6, 12000, 1),
+            (7, 15000, 1),
+        ]:
+            packet = RtpPacket(
+                sequence_number=sequence_number, timestamp=timestamp, marker=marker
+            )
+            packet._data = b"%04d" % sequence_number
+            packet._starts_frame = sequence_number != 6
+            packet._is_keyframe = sequence_number in [0, 7]
+            request_keyframe, frames = jbuffer.add(packet)
+            self.assertFalse(request_keyframe)
+            released += [x.data for x in frames]
+        self.assertEqual(released, [b"0000", b"0007"])
+        self.assertEqual(jbuffer.frames_dropped, 2)
+
+    def test_request_keyframe(self) -> None:
         """
         Video jitter buffer.
         """
         jbuffer = VideoJitterBuffer(capacity=128)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2000, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=2000, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertEqual(jbuffer._origin, 2000)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
         # test_add_seq_too_low_reset for video (capacity >= 128)
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=1, timestamp=1234))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=1, timestamp=1234)
+        )
         self.assertFrames(frames, [])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertTrue(pli_flag)
+        self.assertTrue(request_keyframe)
 
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=128, timestamp=1235))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=128, timestamp=1235)
+        )
         self.assertFrames(frames, [])
         self.assertEqual(jbuffer._origin, 1)
-        self.assertFalse(pli_flag)
+        self.assertFalse(request_keyframe)
 
         # test_add_seq_too_high_discard_one for video (capacity >= 128)
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=129, timestamp=1235))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=129, timestamp=1235)
+        )
         self.assertFrames(frames, [])
         self.assertEqual(jbuffer._origin, 128)
-        self.assertTrue(pli_flag)
+        self.assertTrue(request_keyframe)
 
         # test_add_seq_too_high_reset for video (capacity >= 128)
-        pli_flag, frames = jbuffer.add(RtpPacket(sequence_number=2000, timestamp=2345))
+        request_keyframe, frames = jbuffer.add(
+            RtpPacket(sequence_number=2000, timestamp=2345)
+        )
         self.assertFrames(frames, [])
         self.assertEqual(jbuffer._origin, 2000)
-        self.assertTrue(pli_flag)
+        self.assertTrue(request_keyframe)
