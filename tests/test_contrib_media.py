@@ -258,6 +258,25 @@ class MediaRelayTest(MediaTestCase):
         )
 
     @asynctest
+    async def test_audio_late_consumer(self) -> None:
+        for buffered in [True, False]:
+            with self.subTest(buffered=buffered):
+                source = AudioStreamTrack()
+                relay = MediaRelay()
+                proxy1 = relay.subscribe(source, buffered=buffered)
+                proxy2 = relay.subscribe(source, buffered=buffered)
+                await proxy1.recv()
+
+                # end the source before the second consumer reads anything
+                source.stop()
+                with self.assertRaises(MediaStreamError):
+                    while True:
+                        await proxy1.recv()
+
+                with self.assertRaises(MediaStreamError):
+                    await asyncio.wait_for(proxy2.recv(), timeout=1)
+
+    @asynctest
     async def test_audio_stop_consumer(self) -> None:
         source = AudioStreamTrack()
         relay = MediaRelay()
