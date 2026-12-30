@@ -4418,6 +4418,32 @@ class RTCSctpTransportTest(TestCase):
             self.assertIsNone(client._t3_handle)
 
     @asynctest
+    async def test_t3_expired_backoff(self) -> None:
+        async with client_standalone() as client:
+            client._rto = 1
+            client._send_chunk = noop_send_chunk  # type: ignore
+            await client._send(123, 456, b"M")
+
+            # The timer backs off, up to a limit.
+            for expected in [2, 3, 3]:
+                client._t3_expired()
+                await asyncio.sleep(0)
+                self.assertEqual(client._rto, expected)
+                assert client._t3_handle is not None
+                self.assertAlmostEqual(
+                    client._t3_handle.when() - client._loop.time(), expected, places=1
+                )
+
+            # The limit does not reduce a longer RTO.
+            client._rto = 5
+            client._t3_expired()
+            self.assertEqual(client._rto, 5)
+
+            # A new RTT measurement ends the backoff.
+            client._update_rto(0.1)
+            self.assertEqual(client._rto, 1)
+
+    @asynctest
     async def test_t3_expired_forward_tsn_lost(self) -> None:
         sent: list[Chunk] = []
 
