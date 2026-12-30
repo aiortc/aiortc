@@ -179,12 +179,10 @@ class JitterBuffer:
                 self._packets[(self._origin + i) % self._capacity]
                 for i in range(start, end)
             ]
-            frames.append(
-                JitterFrame(
-                    data=b"".join([x._data for x in packets]),
-                    timestamp=packets[0].timestamp,
-                )
-            )
+            data = b"".join([x._data for x in packets])
+            # Padding only fills its sequence number, it is not a frame.
+            if data:
+                frames.append(JitterFrame(data=data, timestamp=packets[0].timestamp))
             start = end
         self.remove(start)
         return frames

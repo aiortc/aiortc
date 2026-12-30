@@ -711,6 +711,34 @@ class RTCRtpReceiverTest(CodecTestCase):
             )
 
     @asynctest
+    async def test_rtp_padding_between_frames(self) -> None:
+        async with create_receiver("video") as receiver:
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # Packet 1 is only padding, with the timestamp of the previous frame.
+            packets = create_rtp_video_packets(self, codec=VP8_CODEC, frames=3)
+            padding = RtpPacket(
+                payload_type=VP8_CODEC.payloadType,
+                sequence_number=1,
+                ssrc=1234,
+                timestamp=packets[0].timestamp,
+            )
+            packets[1].sequence_number = 2
+            packets[2].sequence_number = 3
+            for packet in [packets[0], padding, packets[1], packets[2]]:
+                await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+
+            # The frames which follow the padding are decoded.
+            for packet in packets:
+                frame = self.ensureIsInstance(
+                    await asyncio.wait_for(receiver.track.recv(), timeout=5),
+                    av.VideoFrame,
+                )
+                self.assertEqual(frame.pts, packet.timestamp)
+
+    @asynctest
     async def test_rtp_silence_after_retransmission(self) -> None:
         pli = []
 
