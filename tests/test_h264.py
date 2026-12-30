@@ -7,6 +7,7 @@ import av
 from aiortc.codecs import get_decoder, get_encoder
 from aiortc.codecs.base import EncoderConfig
 from aiortc.codecs.h264 import (
+    START_CODE,
     H264Decoder,
     H264Encoder,
     H264PayloadDescriptor,
@@ -35,7 +36,7 @@ class H264PayloadDescriptorTest(TestCase):
         descr, rest = H264PayloadDescriptor.parse(payload)
         self.assertEqual(descr.first_fragment, True)
         self.assertEqual(repr(descr), "H264PayloadDescriptor(FF=True)")
-        self.assertEqual(rest[:4], b"\00\00\00\01")
+        self.assertEqual(rest[:4], START_CODE)
         self.assertEqual(len(rest), 26)
 
     def test_parse_stap_a_truncated(self) -> None:
@@ -63,7 +64,7 @@ class H264PayloadDescriptorTest(TestCase):
         descr, rest = H264PayloadDescriptor.parse(payload)
         self.assertEqual(descr.first_fragment, True)
         self.assertEqual(repr(descr), "H264PayloadDescriptor(FF=True)")
-        self.assertEqual(rest[:4], b"\00\00\00\01")
+        self.assertEqual(rest[:4], START_CODE)
         self.assertEqual(len(rest), 916)
 
     def test_parse_fu_a_2(self) -> None:
@@ -71,7 +72,7 @@ class H264PayloadDescriptorTest(TestCase):
         descr, rest = H264PayloadDescriptor.parse(payload)
         self.assertEqual(descr.first_fragment, False)
         self.assertEqual(repr(descr), "H264PayloadDescriptor(FF=False)")
-        self.assertNotEqual(rest[:4], b"\00\00\00\01")
+        self.assertNotEqual(rest[:4], START_CODE)
         self.assertEqual(len(rest), 912)
 
     def test_parse_fu_a_truncated(self) -> None:
@@ -84,7 +85,7 @@ class H264PayloadDescriptorTest(TestCase):
         descr, rest = H264PayloadDescriptor.parse(payload)
         self.assertEqual(descr.first_fragment, True)
         self.assertEqual(repr(descr), "H264PayloadDescriptor(FF=True)")
-        self.assertEqual(rest[:4], b"\00\00\00\01")
+        self.assertEqual(rest[:4], START_CODE)
         self.assertEqual(rest[4:], payload)
         self.assertEqual(len(rest), 564)
 
@@ -207,20 +208,20 @@ class H264Test(CodecTestCase):
 
         # 4-byte start code
         packages = list(
-            H264Encoder._split_bitstream(b"\x00\x00\x00\x01\xff\x00\x00\x00\x01\xfb")
+            H264Encoder._split_bitstream(START_CODE + b"\xff" + START_CODE + b"\xfb")
         )
         self.assertEqual(packages, [b"\xff", b"\xfb"])
 
         # Multiple bytes in a packet
         packages = list(
             H264Encoder._split_bitstream(
-                b"\x00\x00\x00\x01\xff\xab\xcd\x00\x00\x00\x01\xfb"
+                START_CODE + b"\xff\xab\xcd" + START_CODE + b"\xfb"
             )
         )
         self.assertEqual(packages, [b"\xff\xab\xcd", b"\xfb"])
 
         # Skip leading 0s
-        packages = list(H264Encoder._split_bitstream(b"\x00\x00\x00\x01\xff"))
+        packages = list(H264Encoder._split_bitstream(START_CODE + b"\xff"))
         self.assertEqual(packages, [b"\xff"])
 
         # Both leading and trailing 0s
@@ -321,7 +322,6 @@ class H264Test(CodecTestCase):
             self.assertEqual(h264_is_keyframe(data), keyframe)
 
     def test_is_keyframe_requires_first_slice_of_picture(self) -> None:
-        start_code = b"\x00\x00\x00\x01"
         sps = bytes([0x67, 0x42, 0xC0, 0x1F])
         idr_first_slice = bytes([0x65, 0x88, 0x84])
         idr_later_slice = bytes([0x65, 0x40, 0x20])
@@ -329,25 +329,25 @@ class H264Test(CodecTestCase):
 
         # A complete keyframe holds the parameter sets and the first IDR slice.
         self.assertTrue(
-            h264_is_keyframe(start_code + sps + start_code + idr_first_slice)
+            h264_is_keyframe(START_CODE + sps + START_CODE + idr_first_slice)
         )
         # A keyframe split into several slices remains a keyframe.
         self.assertTrue(
             h264_is_keyframe(
-                start_code + idr_first_slice + start_code + idr_later_slice
+                START_CODE + idr_first_slice + START_CODE + idr_later_slice
             )
         )
         # A picture whose first slice was lost starts with a later slice.
-        self.assertFalse(h264_is_keyframe(start_code + idr_later_slice))
+        self.assertFalse(h264_is_keyframe(START_CODE + idr_later_slice))
         # Data which does not start at a NAL unit boundary is not a keyframe,
         # even when it holds IDR slices further on.
-        self.assertFalse(h264_is_keyframe(b"\x65\x88" + start_code + idr_later_slice))
+        self.assertFalse(h264_is_keyframe(b"\x65\x88" + START_CODE + idr_later_slice))
         # A non-IDR slice is not a keyframe.
-        self.assertFalse(h264_is_keyframe(start_code + non_idr_slice))
+        self.assertFalse(h264_is_keyframe(START_CODE + non_idr_slice))
         # A truncated IDR slice has no complete slice header.
-        self.assertFalse(h264_is_keyframe(start_code + bytes([0x65])))
+        self.assertFalse(h264_is_keyframe(START_CODE + bytes([0x65])))
         # A frame which only carries parameter sets has no slice at all.
-        self.assertFalse(h264_is_keyframe(start_code + sps))
+        self.assertFalse(h264_is_keyframe(START_CODE + sps))
 
     def test_frame_encoder(self) -> None:
         encoder = self.ensureIsInstance(get_encoder(H264_CODEC), H264Encoder)
