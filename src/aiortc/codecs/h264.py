@@ -22,7 +22,10 @@ MAX_FRAME_RATE = 30
 
 NAL_TYPE_FU_A = 28
 NAL_TYPE_IDR = 5
+NAL_TYPE_SLICE = 1
 NAL_TYPE_STAP_A = 24
+
+START_CODE = bytes([0, 0, 0, 1])
 
 NAL_HEADER_SIZE = 1
 FU_A_HEADER_SIZE = 2
@@ -68,7 +71,7 @@ class H264PayloadDescriptor:
 
         if nal_type in range(1, 24):
             # single NAL unit
-            output = bytes([0, 0, 0, 1]) + data
+            output = START_CODE + data
             obj = cls(first_fragment=True)
         elif nal_type == NAL_TYPE_FU_A:
             # fragmentation unit
@@ -78,7 +81,7 @@ class H264PayloadDescriptor:
 
             if first_fragment:
                 original_nal_header = bytes([f_nri | original_nal_type])
-                output += bytes([0, 0, 0, 1])
+                output += START_CODE
                 output += original_nal_header
             output += data[pos:]
 
@@ -100,7 +103,7 @@ class H264PayloadDescriptor:
             offsets.append(len(data) + LENGTH_FIELD_SIZE)
             for start, end in pairwise(offsets):
                 end -= LENGTH_FIELD_SIZE
-                output += bytes([0, 0, 0, 1])
+                output += START_CODE
                 output += data[start:end]
 
             obj = cls(first_fragment=True)
@@ -317,13 +320,19 @@ class H264Encoder(Encoder):
         self.codec = None
 
 
-def h264_depayload(payload: bytes) -> bytes:
+def h264_depayload(payload: bytes) -> tuple[bytes, bool]:
     descriptor, data = H264PayloadDescriptor.parse(payload)
-    return data
+    nalu = data[len(START_CODE) :]
+    starts_frame = descriptor.first_fragment and len(nalu) > 1
+    if starts_frame and nalu[0] & 0x1F in (NAL_TYPE_SLICE, NAL_TYPE_IDR):
+        # The first slice has first_mb_in_slice 0, which is coded as a single 1 bit
+        # (ITU-T H.264 section 7.3.3).
+        starts_frame = bool(nalu[1] & 0x80)
+    return data, starts_frame
 
 
 def h264_is_keyframe(data: bytes) -> bool:
+    # Data before the first start code continues an earlier NAL unit.
     return any(
-        nalu and nalu[0] & 0x1F == NAL_TYPE_IDR
-        for nalu in data.split(bytes([0, 0, 0, 1]))
+        nalu and nalu[0] & 0x1F == NAL_TYPE_IDR for nalu in data.split(START_CODE)[1:]
     )

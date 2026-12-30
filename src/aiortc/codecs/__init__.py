@@ -104,13 +104,16 @@ def init_codecs() -> None:
         )
 
 
-def depayload(codec: RTCRtpCodecParameters, payload: bytes) -> bytes:
+def depayload(codec: RTCRtpCodecParameters, payload: bytes) -> tuple[bytes, bool]:
+    """
+    Return the media data of an RTP payload, and whether it can start a frame.
+    """
     if codec.name == "VP8":
         return vp8_depayload(payload)
     elif codec.name == "H264":
         return h264_depayload(payload)
     else:
-        return payload
+        return payload, True
 
 
 def get_capabilities(kind: str) -> RTCRtpCapabilities:

@@ -751,6 +751,9 @@ class RtcpPacket:
 class RtpPacket:
     # The depayloaded media data, set by the receiver for the jitter buffer.
     _data: bytes
+    # Whether the packet can start a frame, and whether it belongs to a keyframe.
+    _starts_frame: bool = True
+    _is_keyframe: bool = False
 
     def __init__(
         self,

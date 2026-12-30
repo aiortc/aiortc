@@ -469,122 +469,114 @@ class JitterBufferTest(TestCase):
         self.assertFrames(frames, [(b"0001", 1235), (b"0002", 1236), (b"0003", 1237)])
         self.assertEqual(jbuffer._origin, 4)
 
-    def test_remove_video_frame_overdue(self) -> None:
+    def test_remove_video_keyframe_after_gap(self) -> None:
         """
-        Video jitter buffer, a missing packet is given up on after a second.
-        """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
-
-        # The first frame is packets 0 to 2, and packet 1 is lost.
-        packets = [
-            RtpPacket(sequence_number=0, timestamp=0),
-            RtpPacket(sequence_number=2, timestamp=0, marker=1),
-        ]
-
-        # The next frames are complete, with one packet each.
-        for sequence_number in range(3, 33):
-            packets.append(
-                RtpPacket(
-                    sequence_number=sequence_number,
-                    timestamp=(sequence_number - 2) * 3000,
-                    marker=1,
-                )
-            )
-
-        for packet in packets:
-            packet._data = b"%04d" % packet.sequence_number
-            pli_flag, frames = jbuffer.add(packet)
-            self.assertFrames(frames, [])
-            self.assertFalse(pli_flag)
-
-        # One second after the first frame, it is dropped.
-        packet = RtpPacket(sequence_number=33, timestamp=93000, marker=1)
-        packet._data = b"0033"
-        pli_flag, frames = jbuffer.add(packet)
-        self.assertFrames(frames, [(b"%04d" % i, (i - 2) * 3000) for i in range(3, 34)])
-        self.assertEqual(jbuffer._origin, 34)
-        self.assertTrue(pli_flag)
-
-    def test_remove_video_frames_overdue(self) -> None:
-        """
-        Video jitter buffer, several missing packets are given up on at once.
+        Video jitter buffer, a complete keyframe does not wait for older packets.
         """
         jbuffer = JitterBuffer(capacity=128, is_video=True)
 
-        # Packet 1 of the first frame and packet 4 of the second frame are lost.
+        # Packet 1 is lost. The keyframe is packets 3 to 5, and arrives out of order.
         packets = [
-            RtpPacket(sequence_number=0, timestamp=0),
-            RtpPacket(sequence_number=2, timestamp=0, marker=1),
-            RtpPacket(sequence_number=3, timestamp=3000),
-            RtpPacket(sequence_number=5, timestamp=3000, marker=1),
+            RtpPacket(sequence_number=0, timestamp=0, marker=1),
+            RtpPacket(sequence_number=2, timestamp=3000, marker=1),
+            RtpPacket(sequence_number=6, timestamp=9000, marker=1),
+            RtpPacket(sequence_number=5, timestamp=6000, marker=1),
+            RtpPacket(sequence_number=3, timestamp=6000),
+            RtpPacket(sequence_number=4, timestamp=6000),
         ]
+        packets[4]._is_keyframe = True
+        packets[5]._starts_frame = False
+        packets[3]._starts_frame = False
+        released = []
         for packet in packets:
             packet._data = b"%04d" % packet.sequence_number
             pli_flag, frames = jbuffer.add(packet)
-            self.assertFrames(frames, [])
             self.assertFalse(pli_flag)
+            released.append([(x.data, x.timestamp) for x in frames])
 
-        # After a pause, both incomplete frames are dropped.
-        packet = RtpPacket(sequence_number=6, timestamp=120000, marker=1)
-        packet._data = b"0006"
-        pli_flag, frames = jbuffer.add(packet)
-        self.assertFrames(frames, [(b"0006", 120000)])
+        self.assertEqual(
+            released,
+            [
+                [(b"0000", 0)],
+                [],
+                [],
+                [],
+                [],
+                [(b"000300040005", 6000), (b"0006", 9000)],
+            ],
+        )
         self.assertEqual(jbuffer._origin, 7)
-        self.assertTrue(pli_flag)
 
-    def test_give_up(self) -> None:
+    def test_remove_video_keyframe_after_gap_incomplete(self) -> None:
         """
-        Video jitter buffer, a missing packet is given up on without a new packet.
+        Video jitter buffer, an incomplete keyframe waits for its packets.
         """
-        jbuffer = JitterBuffer(capacity=128, is_video=True)
+        for lost in [2, 3, 4]:
+            with self.subTest(lost=lost):
+                jbuffer = JitterBuffer(capacity=128, is_video=True)
 
-        # Packet 1 of the first frame is lost.
-        for packet in [
-            RtpPacket(sequence_number=0, timestamp=0),
-            RtpPacket(sequence_number=2, timestamp=0, marker=1),
-            RtpPacket(sequence_number=3, timestamp=3000, marker=1),
-        ]:
-            packet._data = b"%04d" % packet.sequence_number
-            pli_flag, frames = jbuffer.add(packet)
-            self.assertFrames(frames, [])
-            self.assertFalse(pli_flag)
+                # The keyframe is packets 2 to 4, and packet 1 is lost too.
+                for sequence_number in [0, 2, 3, 4, 5]:
+                    if sequence_number == lost:
+                        continue
+                    packet = RtpPacket(
+                        sequence_number=sequence_number,
+                        timestamp={0: 0, 5: 9000}.get(sequence_number, 6000),
+                        marker=int(sequence_number in [0, 4, 5]),
+                    )
+                    packet._data = b"%04d" % sequence_number
+                    packet._is_keyframe = sequence_number in [2, 3, 4]
+                    packet._starts_frame = sequence_number in [0, 2, 5]
+                    pli_flag, frames = jbuffer.add(packet)
+                    self.assertFalse(pli_flag)
+                    self.assertEqual(len(frames), int(sequence_number == 0))
+                self.assertEqual(jbuffer._origin, 1)
 
-        # After exactly a second, the packet may still arrive.
-        pli_flag, frames = jbuffer.give_up(90000)
-        self.assertFrames(frames, [])
-        self.assertFalse(pli_flag)
-
-        pli_flag, frames = jbuffer.give_up(90001)
-        self.assertFrames(frames, [(b"0003", 3000)])
-        self.assertEqual(jbuffer._origin, 4)
-        self.assertTrue(pli_flag)
-
-        # There is nothing left to give up on.
-        pli_flag, frames = jbuffer.give_up(180000)
-        self.assertFrames(frames, [])
-        self.assertEqual(jbuffer._origin, 4)
-        self.assertFalse(pli_flag)
-
-    def test_give_up_no_gap(self) -> None:
+    def test_remove_video_frame_without_start(self) -> None:
         """
-        Video jitter buffer, a frame which is not missing any packet is kept.
+        Video jitter buffer, a frame whose start is missing is dropped.
         """
         jbuffer = JitterBuffer(capacity=128, is_video=True)
 
-        # The sender pauses without setting the marker bit.
-        packet = RtpPacket(sequence_number=0, timestamp=0)
+        # The stream starts in the middle of a frame.
+        packet = RtpPacket(sequence_number=0, timestamp=0, marker=1)
         packet._data = b"0000"
-        jbuffer.add(packet)
-        pli_flag, frames = jbuffer.give_up(180000)
+        packet._starts_frame = False
+        pli_flag, frames = jbuffer.add(packet)
         self.assertFrames(frames, [])
-        self.assertFalse(pli_flag)
+        self.assertTrue(pli_flag)
+        self.assertEqual(jbuffer._origin, 1)
 
-        # The frame is released once the sender resumes.
-        packet = RtpPacket(sequence_number=1, timestamp=270000)
+        packet = RtpPacket(sequence_number=1, timestamp=3000, marker=1)
         packet._data = b"0001"
         pli_flag, frames = jbuffer.add(packet)
-        self.assertFrames(frames, [(b"0000", 0)])
+        self.assertFrames(frames, [(b"0001", 3000)])
         self.assertFalse(pli_flag)
+
+    def test_remove_video_frame_without_start_overflow(self) -> None:
+        """
+        Video jitter buffer, an overflow does not release the end of a frame.
+        """
+        jbuffer = JitterBuffer(capacity=4, is_video=True)
+
+        # Packet 1 is lost, which starts the frame packet 2 ends.
+        for sequence_number in [0, 2, 3]:
+            packet = RtpPacket(
+                sequence_number=sequence_number,
+                timestamp=sequence_number * 3000,
+                marker=int(sequence_number != 0),
+            )
+            packet._data = b"%04d" % sequence_number
+            packet._starts_frame = sequence_number != 2
+            pli_flag, frames = jbuffer.add(packet)
+            self.assertFrames(frames, [])
+            self.assertFalse(pli_flag)
+
+        packet = RtpPacket(sequence_number=5, timestamp=15000, marker=1)
+        packet._data = b"0005"
+        pli_flag, frames = jbuffer.add(packet)
+        self.assertFrames(frames, [(b"0003", 9000)])
+        self.assertTrue(pli_flag)
 
     def test_remove_padding(self) -> None:
         """
@@ -612,6 +604,21 @@ class JitterBufferTest(TestCase):
                     released += [(x.data, x.timestamp) for x in frames]
                 self.assertEqual(released, [(b"0000", 0), (b"0003", 1920)])
                 self.assertEqual(jbuffer._origin, 4)
+
+    def test_has_media(self) -> None:
+        jbuffer = JitterBuffer(capacity=4, is_video=True)
+        self.assertFalse(jbuffer.has_media)
+
+        # A packet which is only padding does not count.
+        packet = RtpPacket(sequence_number=0, timestamp=0)
+        packet._data = b""
+        jbuffer.add(packet)
+        self.assertFalse(jbuffer.has_media)
+
+        packet = RtpPacket(sequence_number=2, timestamp=3000)
+        packet._data = b"0002"
+        jbuffer.add(packet)
+        self.assertTrue(jbuffer.has_media)
 
     def test_pli_flag(self) -> None:
         """

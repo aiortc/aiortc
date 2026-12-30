@@ -147,7 +147,7 @@ class CodecTestCase(TestCase):
                 # depacketize
                 data = b""
                 for package in packages:
-                    data += depayload(codec, package)
+                    data += depayload(codec, package)[0]
 
                 # decode
                 frames = decoder.decode(JitterFrame(data=data, timestamp=timestamp))
@@ -183,7 +183,7 @@ class CodecTestCase(TestCase):
             # depacketize
             data = b""
             for package in packages:
-                data += depayload(codec, package)
+                data += depayload(codec, package)[0]
 
             # decode
             frames = decoder.decode(JitterFrame(data=data, timestamp=timestamp))

@@ -15,8 +15,8 @@ from av.frame import Frame
 from . import clock
 from .codecs import depayload, get_capabilities, get_decoder, is_keyframe, is_rtx
 from .exceptions import InvalidStateError
-from .jitterbuffer import MAX_VIDEO_WAIT, JitterBuffer, JitterFrame
-from .mediastreams import VIDEO_CLOCK_RATE, MediaStreamError, MediaStreamTrack
+from .jitterbuffer import JitterBuffer, JitterFrame
+from .mediastreams import MediaStreamError, MediaStreamTrack
 from .rate import RemoteBitrateEstimator
 from .rtcdtlstransport import RTCDtlsTransport
 from .rtcrtpparameters import (
@@ -48,16 +48,25 @@ from .stats import (
     RTCRemoteOutboundRtpStreamStats,
     RTCStatsReport,
 )
-from .utils import uint16_add, uint16_gt, uint32_add
+from .utils import uint16_add, uint16_gt
 
 logger = logging.getLogger(__name__)
 
-# Interval between checks for feedback to repeat or packets to give up on.
+# Interval between checks for feedback to send or repeat.
 FEEDBACK_CHECK_INTERVAL = 0.1
+
+# How long to wait for a decodable frame while media is pending before sending a
+# PLI. Unless a keyframe is needed anyway, leave time to repeat a NACK.
+# libwebrtc also uses 200 ms if it needs a keyframe.
+FRAME_TIMEOUT = 0.5
+KEYFRAME_TIMEOUT = 0.2
 
 # Wait before requesting a missing packet again. This should exceed the RTT, but a
 # static value is allowed (RFC 4588 section 6.3).
 NACK_RETRY_INTERVAL = 0.2
+
+# How long to keep requesting a missing packet.
+NACK_TIMEOUT = 1.0
 
 # Minimum interval between PLIs. Sending one for every undecodable frame leads to
 # many keyframes, which are large (RFC 4585 section 6.3.1), and hence low quality.
@@ -66,7 +75,7 @@ NACK_RETRY_INTERVAL = 0.2
 # value, also used by libwebrtc.
 PLI_INTERVAL = 0.2
 
-# Wait before repeating a PLI if the sender is silent, and how long to keep trying.
+# Wait before repeating an unanswered PLI, and how long the sender may be silent.
 PLI_RETRY_INTERVAL = 1.0
 PLI_RETRY_TIMEOUT = 5.0
 
@@ -169,12 +178,11 @@ class NackGenerator:
         Limit the number of missing packets we track.
 
         Otherwise, the size of RTCP FB messages grows indefinitely. Packets which
-        the jitter buffer no longer waits for are not useful either (RFC 4588
-        section 6.3).
+        are too old are not useful either (RFC 4588 section 6.3).
         """
         if self.max_seq is not None:
             min_seq = uint16_add(self.max_seq, -RTP_HISTORY_SIZE)
-            min_time = now - MAX_VIDEO_WAIT / VIDEO_CLOCK_RATE
+            min_time = now - NACK_TIMEOUT
             for seq, missing_since in list(self.missing.items()):
                 if uint16_gt(min_seq, seq) or missing_since < min_time:
                     del self.missing[seq]
@@ -345,10 +353,8 @@ class RTCRtpReceiver:
         self.__feedback_task: Optional[asyncio.Future[None]] = None
         self.__keyframe_required = kind == "video"
         self.__kind = kind
-        # The last packet which was not a retransmission, its arrival and codec.
-        self.__last_packet: Optional[tuple[float, RTCRtpCodecParameters, RtpPacket]] = (
-            None
-        )
+        # The SSRC and arrival of the last media packet, except retransmissions.
+        self.__last_packet: Optional[tuple[int, float]] = None
         self.__last_pli: Optional[float] = None
         if kind == "audio":
             self.__jitter_buffer = JitterBuffer(capacity=16, prefetch=4)
@@ -373,6 +379,8 @@ class RTCRtpReceiver:
         self.__stopped = False
         self.__timestamp_mapper = TimestampMapper()
         self.__transport = transport
+        # Since when media is pending without a decodable frame.
+        self.__waiting_since: Optional[float] = None
 
         # RTCP
         self.__lsr: dict[int, int] = {}
@@ -585,6 +593,8 @@ class RTCRtpReceiver:
                     encoded_frame.timestamp
                 )
                 self.__decoder_queue.put((codec, encoded_frame))
+        if encoded_frames:
+            self.__waiting_since = None
 
         if pli_flag and self.__keyframe_required:
             now = time.monotonic()
@@ -647,7 +657,7 @@ class RTCRtpReceiver:
             if (
                 self.__nack_generator is not None
                 and self.__last_packet is not None
-                and self.__last_packet[2].ssrc in packet.sources
+                and self.__last_packet[0] in packet.sources
             ):
                 self.__nack_generator.missing.clear()
 
@@ -731,15 +741,17 @@ class RTCRtpReceiver:
         # parse codec-specific information
         try:
             if packet.payload:
-                packet._data = depayload(codec, packet.payload)
+                packet._data, packet._starts_frame = depayload(codec, packet.payload)
+                if self.__kind == "video":
+                    packet._is_keyframe = is_keyframe(codec, packet._data)
             else:
                 packet._data = b""
         except ValueError as exc:
             self.__log_debug("x RTP payload parsing failed: %s", exc)
             return
 
-        if not retransmitted:
-            self.__last_packet = (time.monotonic(), codec, packet)
+        if packet._data and not retransmitted:
+            self.__last_packet = (packet.ssrc, time.monotonic())
 
         # Try to re-assemble encoded frames.
         pli_flag, encoded_frames = self.__jitter_buffer.add(
@@ -751,8 +763,8 @@ class RTCRtpReceiver:
 
     async def _retry_feedback(self) -> None:
         """
-        Give up on overdue packets and repeat feedback which was not answered,
-        whether or not packets still arrive.
+        Send a PLI if no frame could be decoded for some time, and repeat feedback
+        which was not answered, whether or not packets still arrive.
         """
         if (
             not self._enabled
@@ -760,35 +772,32 @@ class RTCRtpReceiver:
             or self.__last_packet is None
         ):
             return
-
-        # Estimate the RTP timestamp the sender has reached if it fell silent.
-        received_at, codec, packet = self.__last_packet
-        silence = time.monotonic() - received_at
-        timestamp = uint32_add(packet.timestamp, int(silence * VIDEO_CLOCK_RATE))
-
-        pli_flag, encoded_frames = self.__jitter_buffer.give_up(timestamp)
-        if pli_flag:
-            await self._handle_encoded_frames(
-                codec, packet.ssrc, encoded_frames, pli_flag=pli_flag
-            )
+        media_ssrc, received_at = self.__last_packet
+        now = time.monotonic()
 
         # The NACK or the retransmission may have been lost (RFC 4588 section 6.3).
         if self.__nack_generator.retry():
             await self._send_rtcp_nack(
-                packet.ssrc, sorted(self.__nack_generator.missing)
+                media_ssrc, sorted(self.__nack_generator.missing)
             )
 
-        # Repeat a PLI only if the sender is silent, otherwise the keyframe may be
-        # on its way. Frames which arrive without one trigger a PLI by themselves.
-        now = time.monotonic()
+        # A pause between frames is not a reason to send a PLI.
+        if not self.__keyframe_required and not self.__jitter_buffer.has_media:
+            self.__waiting_since = None
+            return
+        if self.__waiting_since is None:
+            self.__waiting_since = now
+
+        # Leave the keyframe some time to arrive before repeating a PLI, and stop if
+        # the sender is gone.
+        timeout = KEYFRAME_TIMEOUT if self.__keyframe_required else FRAME_TIMEOUT
         if (
-            self.__keyframe_required
-            and self.__last_pli is not None
-            and now - self.__last_pli >= PLI_RETRY_INTERVAL
-            and PLI_RETRY_INTERVAL <= silence < PLI_RETRY_TIMEOUT
+            now - self.__waiting_since >= timeout
+            and (self.__last_pli is None or now - self.__last_pli >= PLI_RETRY_INTERVAL)
+            and now - received_at < PLI_RETRY_TIMEOUT
         ):
             self.__last_pli = now
-            await self._send_rtcp_pli(packet.ssrc)
+            await self._send_rtcp_pli(media_ssrc)
 
     async def _run_feedback(self) -> None:
         while True:
