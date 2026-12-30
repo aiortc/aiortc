@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 COOKIE_LENGTH = 24
 COOKIE_LIFETIME = 60
 MAX_STREAMS = 65535
+# The memory used by a chunk we hold, on top of its user data.
+RECEIVE_CHUNK_OVERHEAD = 320
+RECEIVE_WINDOW = 1024 * 1024
 
 # packet and chunk constants
 SCTP_COMMON_HEADER_LENGTH = 12
@@ -599,6 +602,15 @@ class InboundMessage:
     def is_started(self) -> bool:
         return bool(self.chunks[0].flags & SCTP_DATA_FIRST_FRAG)
 
+    @property
+    def window_size(self) -> int:
+        """
+        How much of the receive window the message uses.
+        """
+        return sum(
+            len(chunk.user_data) + RECEIVE_CHUNK_OVERHEAD for chunk in self.chunks
+        )
+
     def is_followed_by(self, other: "InboundMessage") -> bool:
         """
         Whether the other fragments continue this message.
@@ -661,7 +673,7 @@ class InboundReassembly:
     def prune(self, tsn: int, *, reset_streams: Sequence[int] = ()) -> int:
         """
         Remove the messages which miss a TSN up to the given cumulative TSN, and
-        return the size of their data (RFC 3758 section 3.6).
+        return how much of the receive window they used (RFC 3758 section 3.6).
         """
         stop = self._find_after(tsn)
         if stop > 0:
@@ -675,11 +687,7 @@ class InboundReassembly:
             ):
                 stop -= 1
 
-        size = sum(
-            len(chunk.user_data)
-            for message in self.messages[:stop]
-            for chunk in message.chunks
-        )
+        size = sum(message.window_size for message in self.messages[:stop])
         del self.messages[:stop]
         return size
 
@@ -779,7 +787,7 @@ class RTCSctpTransport(EventEmitter):
         self._remote_verification_tag = 0
 
         # inbound
-        self._advertised_rwnd = 1024 * 1024
+        self._advertised_rwnd = RECEIVE_WINDOW
         self._inbound_reassembly = InboundReassembly()
         self._inbound_streams: dict[int, InboundStream] = {}
         self._inbound_streams_count = 0
@@ -958,7 +966,7 @@ class RTCSctpTransport(EventEmitter):
         """
         init_ack = InitAckChunk()
         init_ack.initiate_tag = initiate_tag
-        init_ack.advertised_rwnd = self._advertised_rwnd
+        init_ack.advertised_rwnd = max(0, self._advertised_rwnd)
         init_ack.outbound_streams = self._outbound_streams_count
         init_ack.inbound_streams = self._inbound_streams_max
         init_ack.initial_tsn = self._local_tsn
@@ -1385,12 +1393,31 @@ class RTCSctpTransport(EventEmitter):
             self.__log_debug("x DATA chunk TSN %d is too far ahead", chunk.tsn)
             return
 
+        if self._advertised_rwnd <= 0:
+            next_tsn = tsn_plus_one(self._last_received_tsn)
+
+            # Once the window is full, only accept the next TSN, as the data we
+            # hold after a gap is waiting for it (RFC 9260 section 6.2).
+            if uint32_gt(chunk.tsn, next_tsn):
+                self.__log_debug("x DATA chunk TSN %d exceeds the window", chunk.tsn)
+                return
+
+            # Without a gap, the window is full of a message which is too large to
+            # ever be complete. With one, bound what is received to fill it.
+            if chunk.tsn == next_tsn and (
+                not self._sack_ranges or self._advertised_rwnd <= -RECEIVE_WINDOW
+            ):
+                self.__log_debug("x DATA cannot be reassembled within the window")
+                await self._abort()
+                self._set_association_state(AssociationState.CLOSED)
+                return
+
         # Mark the TSN as received.
         if self._mark_received(chunk.tsn):
             return
 
         # Reassemble the message, then deliver those which are in order.
-        self._advertised_rwnd -= len(chunk.user_data)
+        self._advertised_rwnd -= len(chunk.user_data) + RECEIVE_CHUNK_OVERHEAD
         message = self._inbound_reassembly.add_chunk(chunk)
         if message is not None:
             if message.chunks[0].flags & SCTP_DATA_UNORDERED:
@@ -1445,10 +1472,9 @@ class RTCSctpTransport(EventEmitter):
         """
         Release a message from the receive window and deliver it.
         """
-        data = message.data
-        self._advertised_rwnd += len(data)
+        self._advertised_rwnd += message.window_size
         await self._receive(
-            message.chunks[0].stream_id, message.chunks[0].protocol, data
+            message.chunks[0].stream_id, message.chunks[0].protocol, message.data
         )
 
     async def _receive_sack_chunk(self, chunk: SackChunk) -> None:
@@ -1675,7 +1701,7 @@ class RTCSctpTransport(EventEmitter):
                 inbound_stream = self._inbound_streams.pop(stream_id, None)
                 if inbound_stream is not None:
                     self._advertised_rwnd += sum(
-                        len(message.data) for message in inbound_stream.messages
+                        message.window_size for message in inbound_stream.messages
                     )
 
                 # close data channel
