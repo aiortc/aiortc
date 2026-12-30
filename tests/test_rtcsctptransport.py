@@ -96,6 +96,7 @@ async def client_standalone() -> AsyncGenerator[RTCSctpTransport, None]:
     async with dummy_dtls_transport_pair() as (_, client_transport):
         client = RTCSctpTransport(client_transport)
         assert client.is_server is False
+        client._remote_rwnd = 131072
 
         try:
             yield client
@@ -858,6 +859,8 @@ class RTCSctpTransportTest(TestCase):
                 self.assertEqual(
                     server._association_state, AssociationState.ESTABLISHED
                 )
+                self.assertEqual(client._remote_rwnd, server._advertised_rwnd)
+                self.assertEqual(server._remote_rwnd, client._advertised_rwnd)
 
     @asynctest
     async def test_connect_peer_ignores_init(self) -> None:
@@ -3017,6 +3020,7 @@ class RTCSctpTransportTest(TestCase):
             # message, including the fragments which are still queued.
             for last_acked in (2, 3, 4):
                 sack = SackChunk()
+                sack.advertised_rwnd = 131072
                 sack.cumulative_tsn = 0
                 sack.gaps = [(2, last_acked)]
                 await client._receive_chunk(sack)
@@ -3547,6 +3551,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 1
             await client._receive_chunk(sack)
 
@@ -3559,6 +3564,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 3
             await client._receive_chunk(sack)
 
@@ -3571,6 +3577,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 5
             await client._receive_chunk(sack)
 
@@ -3583,6 +3590,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 7
             await client._receive_chunk(sack)
 
@@ -3595,6 +3603,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 9
             await client._receive_chunk(sack)
 
@@ -3635,6 +3644,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 1
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -3648,6 +3658,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK sack comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 3
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -3661,6 +3672,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 5
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -3674,6 +3686,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging final chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 7
             with self.assertTimerStopped(client):
                 await client._receive_chunk(sack)
@@ -3726,6 +3739,7 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(reset_requests(), [])
 
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 2
             await client._receive_chunk(sack)
             self.assertEqual(outstanding_tsns(client), [3])
@@ -3734,6 +3748,7 @@ class RTCSctpTransportTest(TestCase):
 
             # Once the second message is sent, the stream is reset after it.
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 3
             await client._receive_chunk(sack)
             self.assertEqual(outstanding_tsns(client), [4])
@@ -3750,6 +3765,110 @@ class RTCSctpTransportTest(TestCase):
                 ],
             )
             self.assertEqual(channel.readyState, "closing")
+
+    @asynctest
+    async def test_send_data_window_closed(self) -> None:
+        sent_tsns = []
+
+        async def mock_send_chunk(chunk: Chunk) -> None:
+            assert isinstance(chunk, DataChunk)
+            sent_tsns.append(chunk.tsn)
+
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 4294967295
+            client._last_sacked_tsn = 4294967295
+            client._local_tsn = 0
+            client._remote_rwnd = USERDATA_MAX_LENGTH - 1
+            client._send_chunk = mock_send_chunk  # type: ignore
+            client._ssthresh = 131072
+
+            # The first chunk does not fit, so a probe is scheduled.
+            await client._send(123, 456, b"M" * USERDATA_MAX_LENGTH * 3)
+            self.assertIsNotNone(client._t3_handle)
+            self.assertEqual(sent_tsns, [])
+            self.assertEqual(queued_tsns(client), [0, 1, 2])
+
+            # Sending more data does not delay the probe.
+            with self.assertTimerPreserved(client):
+                await client._send(123, 456, b"M")
+            self.assertEqual(sent_tsns, [])
+
+            # A single chunk is sent as a probe.
+            client._t3_expired()
+            await asyncio.sleep(0)
+            self.assertIsNotNone(client._t3_handle)
+            self.assertEqual(sent_tsns, [0])
+            self.assertEqual(outstanding_tsns(client), [0])
+            self.assertEqual(queued_tsns(client), [1, 2, 3])
+
+            # The probe is dropped, so it is sent again.
+            sack = SackChunk()
+            sack.cumulative_tsn = 4294967295
+            await client._receive_chunk(sack)
+            self.assertEqual(sent_tsns, [0])
+            client._t3_expired()
+            await asyncio.sleep(0)
+            self.assertEqual(sent_tsns, [0, 0])
+
+            # The probe is acknowledged but the window is still closed, so
+            # another one is scheduled.
+            sack.cumulative_tsn = 0
+            with self.assertTimerRestarted(client):
+                await client._receive_chunk(sack)
+            self.assertEqual(sent_tsns, [0, 0])
+            self.assertEqual(outstanding_tsns(client), [])
+
+            # The congestion window is not affected.
+            self.assertEqual(client._cwnd, 3 * USERDATA_MAX_LENGTH)
+            self.assertEqual(client._ssthresh, 131072)
+
+            # The window opens, so the remaining data is sent.
+            sack.advertised_rwnd = 131072
+            with self.assertTimerRestarted(client):
+                await client._receive_chunk(sack)
+            self.assertEqual(sent_tsns, [0, 0, 1, 2, 3])
+            self.assertEqual(queued_tsns(client), [])
+
+    @asynctest
+    async def test_send_data_window_limited(self) -> None:
+        sent_tsns = []
+
+        async def mock_send_chunk(chunk: Chunk) -> None:
+            assert isinstance(chunk, DataChunk)
+            sent_tsns.append(chunk.tsn)
+
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 4294967295
+            client._last_sacked_tsn = 4294967295
+            client._local_tsn = 0
+            client._remote_rwnd = 2 * USERDATA_MAX_LENGTH
+            client._send_chunk = mock_send_chunk  # type: ignore
+            client._ssthresh = 131072
+
+            # The congestion window allows 3 chunks, but the peer only 2.
+            await client._send(123, 456, b"M" * USERDATA_MAX_LENGTH * 6)
+            self.assertEqual(sent_tsns, [0, 1])
+            self.assertEqual(queued_tsns(client), [2, 3, 4, 5])
+
+            # The window includes the data which is still outstanding.
+            sack = SackChunk()
+            sack.advertised_rwnd = 2 * USERDATA_MAX_LENGTH
+            sack.cumulative_tsn = 0
+            await client._receive_chunk(sack)
+            self.assertEqual(sent_tsns, [0, 1, 2])
+
+            # The window closes, but outstanding data is still retransmitted.
+            sack = SackChunk()
+            sack.cumulative_tsn = 0
+            await client._receive_chunk(sack)
+            self.assertEqual(sent_tsns, [0, 1, 2])
+            client._t3_expired()
+            await asyncio.sleep(0)
+            self.assertEqual(sent_tsns, [0, 1, 2, 1])
+            self.assertEqual(queued_tsns(client), [3, 4, 5])
+
+            # This is not a probe, so the congestion window is reduced.
+            self.assertEqual(client._cwnd, USERDATA_MAX_LENGTH)
 
     @asynctest
     async def test_send_data_with_gap(self) -> None:
@@ -3779,6 +3898,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunks 0 and 2
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 0
             sack.gaps = [(2, 2)]  # TSN 1 is missing
             with self.assertTimerRestarted(client):
@@ -3793,6 +3913,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunks 1 and 3
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 3
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -3806,6 +3927,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 5
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -3819,6 +3941,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging final chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 7
             with self.assertTimerStopped(client):
                 await client._receive_chunk(sack)
@@ -3858,6 +3981,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunks 0 and 2
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 0
             sack.gaps = [(2, 2)]  # TSN 1 is missing
             with self.assertTimerRestarted(client):
@@ -3872,6 +3996,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunks 3 and 4
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 0
             sack.gaps = [(2, 4)]  # TSN 1 is missing
             with self.assertTimerPreserved(client):
@@ -3886,6 +4011,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging 2 more chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 0
             sack.gaps = [(2, 6)]  # TSN 1 is missing
             with self.assertTimerRestarted(client):
@@ -3900,6 +4026,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging final chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 7
             with self.assertTimerStopped(client):
                 await client._receive_chunk(sack)
@@ -3939,6 +4066,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunk 2
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 4294967295
             sack.gaps = [(3, 3)]  # TSN 0 and 1 are missing
             with self.assertTimerPreserved(client):
@@ -3953,6 +4081,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunk 3
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 4294967295
             sack.gaps = [(3, 4)]  # TSN 0 and 1 are missing
             with self.assertTimerPreserved(client):
@@ -3967,6 +4096,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunk 4
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 4294967295
             sack.gaps = [(3, 5)]  # TSN 0 and 1 are missing
             with self.assertTimerRestarted(client):
@@ -3981,6 +4111,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging all chunks up to 4
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 4
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -3994,6 +4125,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging final chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 7
             with self.assertTimerStopped(client):
                 await client._receive_chunk(sack)
@@ -4033,6 +4165,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunks 0 and 1
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 1
             with self.assertTimerRestarted(client):
                 await client._receive_chunk(sack)
@@ -4046,6 +4179,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunk 5
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 1
             sack.gaps = [(4, 4)]  # TSN 2, 3 and 4 are missing
             with self.assertTimerPreserved(client):
@@ -4060,6 +4194,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunk 6
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 1
             sack.gaps = [(4, 5)]  # TSN 2, 3 and 4 are missing
             with self.assertTimerPreserved(client):
@@ -4077,6 +4212,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging chunk 7
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 1
             sack.gaps = [(4, 6)]  # TSN 2, 3 and 4 are missing
             with self.assertTimerRestarted(client):
@@ -4091,6 +4227,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in acknowledging all chunks up to 3, and 5, 6, 7
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 3
             sack.gaps = [(2, 4)]  # TSN 4 is missing
             with self.assertTimerRestarted(client):
@@ -4105,6 +4242,7 @@ class RTCSctpTransportTest(TestCase):
 
             # SACK comes in ackowledging all chunks
             sack = SackChunk()
+            sack.advertised_rwnd = 131072
             sack.cumulative_tsn = 7
             with self.assertTimerStopped(client):
                 await client._receive_chunk(sack)
@@ -4201,7 +4339,7 @@ class RTCSctpTransportTest(TestCase):
 
     @asynctest
     async def test_t3_expired(self) -> None:
-        async def noop_transmit() -> None:
+        async def noop_transmit(*, window_probe: bool) -> None:
             pass
 
         async with client_standalone() as client:
@@ -4222,6 +4360,7 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(queued_tsns(client), [])
             for chunk in client._outbound_queue:
                 self.assertEqual(chunk._retransmit, True)
+            self.assertEqual(client._cwnd, USERDATA_MAX_LENGTH)
 
             # let async code complete
             await asyncio.sleep(0)

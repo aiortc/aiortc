@@ -717,6 +717,7 @@ class RTCSctpTransport(EventEmitter):
         self._remote_max_message_size = REMOTE_DEFAULT_MAX_MESSAGE_SIZE
         self._remote_partial_reliability = False
         self._remote_port: Optional[int] = None
+        self._remote_rwnd = 0
         self._remote_verification_tag = 0
 
         # inbound
@@ -1183,6 +1184,7 @@ class RTCSctpTransport(EventEmitter):
             self._last_received_tsn = tsn_minus_one(chunk.initial_tsn)
             self._reconfig_response_seq = tsn_minus_one(chunk.initial_tsn)
             self._remote_verification_tag = chunk.initiate_tag
+            self._remote_rwnd = chunk.advertised_rwnd
             self._ssthresh = chunk.advertised_rwnd
             self._get_extensions(chunk.params)
 
@@ -1241,6 +1243,7 @@ class RTCSctpTransport(EventEmitter):
             self._last_received_tsn = tsn_minus_one(chunk.initial_tsn)
             self._reconfig_response_seq = tsn_minus_one(chunk.initial_tsn)
             self._remote_verification_tag = chunk.initiate_tag
+            self._remote_rwnd = chunk.advertised_rwnd
             self._ssthresh = chunk.advertised_rwnd
             self._get_extensions(chunk.params)
 
@@ -1406,6 +1409,7 @@ class RTCSctpTransport(EventEmitter):
 
         received_time = time.monotonic()
         self._last_sacked_tsn = chunk.cumulative_tsn
+        self._remote_rwnd = chunk.advertised_rwnd
         cwnd_fully_utilized = self._flight_size >= self._cwnd
         done = 0
         done_bytes = 0
@@ -1868,6 +1872,16 @@ class RTCSctpTransport(EventEmitter):
         self._t3_handle = None
         self.__log_debug("x T3 expired")
 
+        # When probing a closed window, the probe is the only chunk outstanding, or
+        # is about to be sent.
+        if self._sent_queue:
+            probing = (
+                len(self._sent_queue) == 1
+                and self._sent_queue[0]._book_size > self._remote_rwnd
+            )
+        else:
+            probing = len(self._outbound_queue) > 0
+
         # mark retransmit or abandoned chunks
         for chunk in self._sent_queue:
             if not self._maybe_abandon(chunk):
@@ -1876,14 +1890,15 @@ class RTCSctpTransport(EventEmitter):
             self._flight_size_decrease(chunk)
         self._update_advanced_peer_ack_point()
 
-        # adjust congestion window
-        self._fast_recovery_exit = None
-        self._partial_bytes_acked = 0
+        # Probing does not change the congestion window (RFC 9260 section 6.1).
+        if not probing:
+            self._fast_recovery_exit = None
+            self._partial_bytes_acked = 0
 
-        self._ssthresh = max(self._cwnd // 2, 4 * USERDATA_MAX_LENGTH)
-        self._cwnd = USERDATA_MAX_LENGTH
+            self._ssthresh = max(self._cwnd // 2, 4 * USERDATA_MAX_LENGTH)
+            self._cwnd = USERDATA_MAX_LENGTH
 
-        asyncio.ensure_future(self._transmit())
+        asyncio.ensure_future(self._transmit(window_probe=True))
 
     def _t3_restart(self) -> None:
         self.__log_debug("- T3 restart")
@@ -1903,9 +1918,12 @@ class RTCSctpTransport(EventEmitter):
             self._t3_handle.cancel()
             self._t3_handle = None
 
-    async def _transmit(self) -> None:
+    async def _transmit(self, *, window_probe: bool = False) -> None:
         """
         Transmit outbound data.
+
+        If `window_probe` is `True`, one chunk may exceed the peer's receive window
+        when no data is outstanding.
         """
         # send FORWARD TSN
         if self._forward_tsn_chunk is not None:
@@ -1944,7 +1962,14 @@ class RTCSctpTransport(EventEmitter):
             retransmit_earliest = False
 
         while self._outbound_queue and self._flight_size < cwnd:
-            chunk = self._outbound_queue.popleft()
+            # Only a probe may exceed the peer's window (RFC 9260 section 6.1).
+            chunk = self._outbound_queue[0]
+            is_probe = window_probe and not self._sent_queue
+            fits_window = self._flight_size + chunk._book_size <= self._remote_rwnd
+            if not fits_window and not is_probe:
+                break
+
+            self._outbound_queue.popleft()
             self._sent_queue.append(chunk)
             self._flight_size_increase(chunk)
 
@@ -1955,6 +1980,11 @@ class RTCSctpTransport(EventEmitter):
             await self._send_chunk(chunk)
             if not self._t3_handle:
                 self._t3_start()
+
+        # The peer's window is closed. Send a probe after one RTO, as the SACK which
+        # opens the window can be lost (RFC 9260 section 6.1).
+        if self._outbound_queue and not self._sent_queue and not self._t3_handle:
+            self._t3_start()
 
     async def _transmit_reconfig(self) -> None:
         if (
