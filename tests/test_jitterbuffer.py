@@ -565,6 +565,70 @@ class JitterBufferTest(TestCase):
         self.assertEqual(jbuffer._origin, 4)
         self.assertFalse(pli_flag)
 
+    def test_give_up_two_losses_separate_batches(self) -> None:
+        """
+        Video jitter buffer, two overdue losses separated by a complete frame
+        are released in separate batches so each loss carries its own PLI flag.
+        """
+        jbuffer = JitterBuffer(capacity=128, is_video=True)
+
+        # Packets 1 and 3 are lost; frames 2 and 4 are complete.
+        for seq, ts in [(0, 0), (2, 6000), (4, 12000)]:
+            packet = RtpPacket(sequence_number=seq, timestamp=ts, marker=1)
+            packet._data = b"%04d" % seq
+            pli_flag, frames = jbuffer.add(packet)
+            if seq == 0:
+                self.assertFrames(frames, [(b"0000", 0)])
+            else:
+                self.assertFrames(frames, [])
+            self.assertFalse(pli_flag)
+
+        # Both packet 1 (next frame ts=6000) and packet 3 (next frame ts=12000)
+        # are overdue at timestamp=102001 (> 12000 + MAX_VIDEO_WAIT).
+        # First give_up drops packet 1 and releases only frame 2.
+        pli_flag, frames = jbuffer.give_up(102001)
+        self.assertFrames(frames, [(b"0002", 6000)])
+        self.assertEqual(jbuffer._origin, 3)
+        self.assertTrue(pli_flag)
+
+        # Second give_up drops packet 3 and releases frame 4 with its own PLI flag.
+        pli_flag, frames = jbuffer.give_up(102001)
+        self.assertFrames(frames, [(b"0004", 12000)])
+        self.assertEqual(jbuffer._origin, 5)
+        self.assertTrue(pli_flag)
+
+        # Nothing left to give up on.
+        pli_flag, frames = jbuffer.give_up(102001)
+        self.assertFrames(frames, [])
+        self.assertFalse(pli_flag)
+
+    def test_add_overflow_does_not_merge_give_up(self) -> None:
+        """
+        Video jitter buffer, overflow removal in add() does not also run
+        give_up() in the same call and merge a later loss into the same batch.
+        """
+        jbuffer = JitterBuffer(capacity=16, is_video=True)
+
+        for seq, ts in [(0, 0), (2, 6000), (4, 12000)]:
+            packet = RtpPacket(sequence_number=seq, timestamp=ts, marker=1)
+            packet._data = b"%04d" % seq
+            jbuffer.add(packet)
+
+        # Packet 17 overflows capacity (origin=1, delta=16), skipping packet 1
+        # and releasing frame 2; packet 3 must not also be given up on here.
+        packet = RtpPacket(sequence_number=17, timestamp=120000, marker=1)
+        packet._data = b"0017"
+        pli_flag, frames = jbuffer.add(packet)
+        self.assertFrames(frames, [(b"0002", 6000)])
+        self.assertEqual(jbuffer._origin, 3)
+        self.assertTrue(pli_flag)
+
+        # A subsequent give_up drops packet 3 and releases frame 4 separately.
+        pli_flag, frames = jbuffer.give_up(120000)
+        self.assertFrames(frames, [(b"0004", 12000)])
+        self.assertEqual(jbuffer._origin, 5)
+        self.assertTrue(pli_flag)
+
     def test_give_up_no_gap(self) -> None:
         """
         Video jitter buffer, a frame which is not missing any packet is kept.

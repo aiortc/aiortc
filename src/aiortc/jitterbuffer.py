@@ -97,7 +97,14 @@ class JitterBuffer:
         frames += self._remove_frames(keep=self._keep)
 
         # A packet which left the buffer has no missing packet before it.
-        if self._is_video and self._packets[pos] is packet:
+        # Skip giving up if we already released frames or flagged a loss, so
+        # frames from separate loss events are not merged under one PLI flag.
+        if (
+            self._is_video
+            and not pli_flag
+            and not frames
+            and self._packets[pos] is packet
+        ):
             gave_up, released = self.give_up(packet.timestamp)
             pli_flag = pli_flag or gave_up
             frames += released
@@ -109,12 +116,16 @@ class JitterBuffer:
         Give up on the missing video packets whose retransmission is overdue at
         the given RTP timestamp, and release the frames which waited for them.
 
+        Stops once at least one complete frame has been released so frames from
+        subsequent overdue gaps are handled in a separate batch with their own
+        PLI flag.
+
         Returns whether a PLI should be sent because packets were dropped, and
         the released frames in order.
         """
         frames: list[JitterFrame] = []
         pli_flag = False
-        while (gap := self._find_overdue_gap(timestamp)) is not None:
+        while not frames and (gap := self._find_overdue_gap(timestamp)) is not None:
             # Remove the frame of the missing packet.
             self.smart_remove(gap + 1)
             pli_flag = True

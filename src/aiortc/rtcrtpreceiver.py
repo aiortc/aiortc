@@ -766,8 +766,10 @@ class RTCRtpReceiver:
         silence = time.monotonic() - received_at
         timestamp = uint32_add(packet.timestamp, int(silence * VIDEO_CLOCK_RATE))
 
-        pli_flag, encoded_frames = self.__jitter_buffer.give_up(timestamp)
-        if pli_flag:
+        while True:
+            pli_flag, encoded_frames = self.__jitter_buffer.give_up(timestamp)
+            if not pli_flag:
+                break
             await self._handle_encoded_frames(
                 codec, packet.ssrc, encoded_frames, pli_flag=pli_flag
             )
