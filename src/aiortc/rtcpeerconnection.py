@@ -513,7 +513,11 @@ class RTCPeerConnection(EventEmitter):
         An :class:`RTCSctpTransport` describing the SCTP transport being used
         for datachannels or `None`.
         """
-        return self.__sctp
+        # It only exists once a description has negotiated it (W3C WebRTC
+        # section 4.4.1.4).
+        if self.__sctp is not None and self.__sctp.mid is not None:
+            return self.__sctp
+        return None
 
     @property
     def signalingState(self) -> str:
