@@ -1097,3 +1097,26 @@ class PlaybackTimelineTest(TestCase):
         self.assertEqual(
             timeline.timestamp("video", 6000, 3000, video_time_base), 108000
         )
+
+class MediaPlayerFlushTest(MediaTestCase):
+    @asynctest
+    async def test_audio_flush_at_eof(self) -> None:
+        # 1000 samples is not a multiple of the 960-sample frame size,
+        # so the final 40 samples are buffered in the resampler at EOF.
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            path = tmp.name
+        with wave.open(path, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            wav.writeframes(b"\x00\x00" * 1000)
+        player = MediaPlayer(path)
+        self.assertIsNotNone(player.audio)
+        assert player.audio is not None
+        samples = 0
+        with self.assertRaises(MediaStreamError):
+            while True:
+                frame = await player.audio.recv()
+                samples += frame.samples
+        self.assertEqual(samples, 1000)
+        os.unlink(path)
