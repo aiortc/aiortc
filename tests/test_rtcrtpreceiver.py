@@ -711,6 +711,46 @@ class RTCRtpReceiverTest(CodecTestCase):
             )
 
     @asynctest
+    async def test_rtp_two_losses_around_keyframe(self) -> None:
+        pli = []
+
+        async def mock_send_rtcp_pli(media_ssrc: int) -> None:
+            pli.append((time.monotonic(), media_ssrc))
+
+        async with create_receiver("video") as receiver:
+            receiver._send_rtcp_pli = mock_send_rtcp_pli  # type: ignore
+            receiver._track = RemoteStreamTrack(kind="video")
+
+            await receiver.receive(RTCRtpReceiveParameters(codecs=[VP8_CODEC]))
+
+            # 5 frames: keyframes at 0 and 2, frames 1 and 3 lost, frame 4 is delta.
+            packets = create_rtp_video_packets(
+                self, codec=VP8_CODEC, frames=5, keyframes=(0, 2)
+            )
+            self.assertEqual(len(packets), 5)
+
+            with patch("time.monotonic", return_value=0.0):
+                for i in (0, 2, 4):
+                    await receiver._handle_rtp_packet(packets[i], arrival_time_ms=0)
+
+            for t in (0.91, 1.01, 1.11, 1.21):
+                with patch("time.monotonic", return_value=t):
+                    await receiver._retry_feedback()
+
+            # Frames 0 and 2 are decoded; frame 4 is dropped because frame 3 was lost.
+            decoded_pts = []
+            for _ in range(2):
+                frame = self.ensureIsInstance(
+                    await asyncio.wait_for(receiver.track.recv(), timeout=5),
+                    av.VideoFrame,
+                )
+                decoded_pts.append(frame.pts)
+            self.assertEqual(decoded_pts, [packets[0].timestamp, packets[2].timestamp])
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(receiver.track.recv(), timeout=0.2)
+            self.assertEqual(pli, [(1.01, 1234)])
+
+    @asynctest
     async def test_rtp_padding_between_frames(self) -> None:
         async with create_receiver("video") as receiver:
             receiver._track = RemoteStreamTrack(kind="video")
