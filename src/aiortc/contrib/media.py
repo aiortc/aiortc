@@ -626,6 +626,7 @@ class RelayStreamTrack(MediaStreamTrack):
         self._relay = relay
         self._source: Optional[MediaStreamTrack] = source
         self._buffered = buffered
+        self._started = False
 
         self._frame: Union[Frame, Packet, None] = None
         self._queue: Optional[asyncio.Queue[Union[Frame, Packet, None]]] = None
@@ -693,11 +694,11 @@ class MediaRelay:
 
     def _start(self, proxy: RelayStreamTrack) -> None:
         track = proxy._source
-        if track is not None and track in self.__proxies:
-            # register proxy
-            if proxy not in self.__proxies[track]:
-                self.__log_debug("Start proxy %s", id(proxy))
-                self.__proxies[track].add(proxy)
+        if track is not None and not proxy._started:
+            # register proxy, even if the source ended since it was created
+            self.__log_debug("Start proxy %s", id(proxy))
+            proxy._started = True
+            self.__proxies.setdefault(track, set()).add(proxy)
 
             # start worker
             if track not in self.__tasks:
