@@ -164,7 +164,12 @@ def player_worker_decode(
                 continue
             if audio_track:
                 if isinstance(exc, (StopIteration, EOFError)) and audio_started:
-                    for frame in audio_resampler.resample(None):
+                    try:
+                        tail = audio_resampler.resample(None)
+                    except Exception:
+                        logger.warning("Failed to flush audio resampler", exc_info=True)
+                        tail = []
+                    for frame in tail:
                         frame.pts = timeline.timestamp(
                             "audio", audio_samples, frame.samples, audio_time_base
                         )
