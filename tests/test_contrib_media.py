@@ -6,6 +6,7 @@ import tempfile
 import time
 import wave
 from collections.abc import Iterator, Sequence
+from types import SimpleNamespace
 from typing import Any, Optional, cast
 from unittest import TestCase
 from unittest.mock import patch
@@ -514,7 +515,7 @@ class MediaPlayerTest(MediaTestCase):
             while True:
                 frame = await player.audio.recv()
                 self.assertAudio(frame)
-                if self.endTime(frame) >= 0.98:
+                if self.endTime(frame) >= 1.0:
                     break
             with self.assertRaises(MediaStreamError):
                 await player.audio.recv()
@@ -523,6 +524,69 @@ class MediaPlayerTest(MediaTestCase):
             # try reading again
             with self.assertRaises(MediaStreamError):
                 await player.audio.recv()
+
+    @asynctest
+    async def test_audio_file_short(self) -> None:
+        for length in (0, 480, 1000):
+            with self.subTest(length=length):
+                path = self.temporary_path("short.wav")
+                with wave.open(path, "wb") as writer:
+                    writer.setparams((1, 2, 48000, 0, "NONE", ""))
+                    writer.writeframes(bytes(2 * length))
+                player = self.createMediaPlayer(path)
+                if isinstance(self, MediaPlayerNoDecodeTest):
+                    self.assertIsNone(player.audio)
+                    continue
+                samples = 0
+                with self.assertRaises(MediaStreamError):
+                    while True:
+                        frame = await asyncio.wait_for(player.audio.recv(), 2)
+                        assert isinstance(frame, av.AudioFrame)
+                        self.assertEqual(frame.pts, samples)
+                        samples += frame.samples
+                self.assertEqual(samples, length)
+                self.assertEqual(player.audio.readyState, "ended")
+
+    @asynctest
+    async def test_flush_failure_ends_tracks(self) -> None:
+        if isinstance(self, MediaPlayerNoDecodeTest):
+            self.skipTest("packet playback does not use the audio resampler")
+        path = self.create_audio_and_video_file("tracks.ts", width=64, height=64)
+        resampler = av.AudioResampler
+        flushes = []
+
+        def make_resampler(**kwargs: Any) -> Any:
+            actual = resampler(**kwargs)
+
+            def resample(frame: Any) -> Any:
+                if frame is None:
+                    flushes.append(True)
+                    raise RuntimeError("injected flush failure")
+                return actual.resample(frame)
+
+            return SimpleNamespace(resample=resample)
+
+        async def drain(track: MediaStreamTrack) -> int:
+            count = 0
+            with self.assertRaises(MediaStreamError):
+                while True:
+                    await track.recv()
+                    count += 1
+            self.assertEqual(track.readyState, "ended")
+            return count
+
+        with patch.object(av, "AudioResampler", make_resampler):
+            player = self.createMediaPlayer(path)
+            try:
+                with self.assertLogs("aiortc.contrib.media", level="WARNING"):
+                    counts = await asyncio.wait_for(
+                        asyncio.gather(drain(player.audio), drain(player.video)), 5
+                    )
+                self.assertTrue(all(count > 0 for count in counts))
+                self.assertEqual(flushes, [True])
+            finally:
+                player.audio.stop()
+                player.video.stop()
 
     @asynctest
     async def test_audio_file_48kHz(self) -> None:

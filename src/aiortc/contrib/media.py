@@ -134,6 +134,7 @@ def player_worker_decode(
 ) -> None:
     audio_sample_rate = 48000
     audio_samples = 0
+    audio_started = False
     audio_time_base = fractions.Fraction(1, audio_sample_rate)
     audio_resampler = av.AudioResampler(
         format="s16",
@@ -162,6 +163,21 @@ def player_worker_decode(
                 timeline.restart()
                 continue
             if audio_track:
+                if isinstance(exc, (StopIteration, EOFError)) and audio_started:
+                    try:
+                        tail = audio_resampler.resample(None)
+                    except Exception:
+                        logger.warning("Failed to flush audio resampler", exc_info=True)
+                        tail = []
+                    for frame in tail:
+                        frame.pts = timeline.timestamp(
+                            "audio", audio_samples, frame.samples, audio_time_base
+                        )
+                        frame.time_base = audio_time_base
+                        audio_samples += frame.samples
+                        asyncio.run_coroutine_threadsafe(
+                            audio_track._queue.put(frame), loop
+                        )
                 asyncio.run_coroutine_threadsafe(audio_track._queue.put(None), loop)
             if video_track:
                 asyncio.run_coroutine_threadsafe(video_track._queue.put(None), loop)
@@ -174,6 +190,7 @@ def player_worker_decode(
                 time.sleep(0.1)
 
         if isinstance(frame, AudioFrame) and audio_track:
+            audio_started = True
             for frame in audio_resampler.resample(frame):
                 # Fix timestamps.
                 frame.pts = timeline.timestamp(
